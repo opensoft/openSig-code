@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 
 import { loadOperatorAuthConfig } from '../../src/api/auth/config.ts';
@@ -9,12 +10,15 @@ import { AUTHORITY_PDF, submitAuthorityEvidence } from '../../src/domain/authori
 import {
   reviewAuthorityEvidence, type AuthorityReviewRequest, type CorroborationResolver, type EstablishedCorroboration,
 } from '../../src/domain/authority/review.ts';
-import { verifyChain } from '../../src/storage/audit/index.ts';
+import { AuditWriter, verifyChain } from '../../src/storage/audit/index.ts';
+import { createBackup, restoreBackup, verifyBackup } from '../../src/storage/backup/index.ts';
 import { openBlobStore } from '../../src/storage/blobs/index.ts';
 import { openDatabase } from '../../src/storage/db/index.ts';
 import { insertAuthorityEntity } from '../../src/storage/repositories/authority-entities.ts';
-import { evidenceReviewHistory } from '../../src/storage/repositories/authority-evidence.ts';
+import { evidenceReviewHistory, readEvidenceSubmission } from '../../src/storage/repositories/authority-evidence.ts';
+import { BlobDisposer } from '../../src/storage/retention/index.ts';
 import { loadMigrations, sha256Hex } from '../../src/storage/schema/migrations.ts';
+import { addEnvelope } from '../audit-chain/support/chain.mjs';
 import { ALPHA, alphaTenantRow, authInput, bearer, cleanup, tempDir, tenantDatabase } from '../server/support.mjs';
 import { createViktoryFixtures } from './fixtures/viktory.ts';
 
@@ -43,7 +47,8 @@ async function openWorld(t: TestContext) {
     const sql = readFileSync(new URL('../../src/storage/schema/pending/' + name + '.sql', import.meta.url), 'utf8');
     return { version, name: String(version).padStart(4, '0') + '-' + name + '.sql', sql, sha256: sha256Hex(sql) };
   });
-  db.migrate([...chain, ...pending]);
+  const migrations = [...chain, ...pending];
+  db.migrate(migrations);
   const store = db.forTenant(tenantId);
   const blobs = openBlobStore({ root: tempDir('authority-review-blobs') });
   const auth = createOperatorAuthenticator(loadOperatorAuthConfig(authInput()));
@@ -85,7 +90,7 @@ async function openWorld(t: TestContext) {
   }
   const review = (...args: Parameters<typeof request>) => reviewAuthorityEvidence(deps, request(...args));
   const history = (subject = submission) => [...evidenceReviewHistory(store, subject.entityId, subject.evidenceId)];
-  return { db, deps, store, submission, reviewer, submitter, service, upload, establish, request, review, history };
+  return { db, path, blobs, migrations, deps, store, submission, reviewer, submitter, service, upload, establish, request, review, history };
 }
 
 test('a scoped human reviewer can request evidence and reject with append-only, private notes', async (t) => {
@@ -208,4 +213,67 @@ test('concurrent changes and revoked grants are checked again after corroboratio
   }
   assert.deepEqual(history().map(({ disposition }) => disposition), ['needs_evidence']);
   assert.equal(store.count('audit_events'), 2);
+});
+
+test('backup and restore require exact authority bytes and retain superseded review history', async (t) => {
+  const { db, path, deps, blobs, migrations, submission, upload, establish, review, history } = await openWorld(t);
+  const replacement = await upload('authority-backup-replacement-01', amended.bytes);
+  establish();
+  assert.equal((await review(verifiedDecision)).ok, true);
+  establish(replacement, amended.digest);
+  assert.equal((await review(verifiedDecision, 1, replacement)).ok, true);
+  assert.equal((await review({ disposition: 'superseded', replacementSubmissionId: replacement.evidenceId }, 2)).ok, true);
+
+  const old = readEvidenceSubmission(db.forTenant(tenantId), entity.entityId, submission.evidenceId);
+  assert.ok(old);
+  const envelopeId = addEnvelope(db, tenantId);
+  const disposable = blobs.put(tenantId, Buffer.from('synthetic envelope-only blob'));
+  const disposal = new BlobDisposer({ db, blobs, audit: new AuditWriter(db, { clock: deps.clock }), clock: deps.clock }).dispose(tenantId, {
+    envelopeId, kind: 'retention', scope: 'all', policyRef: 'synthetic-retention',
+    refs: [old.blobRef, disposable.ref], retainedArtifactDigests: [],
+  });
+  assert.deepEqual(disposal.keptBlobRefs, [old.blobRef]);
+  assert.deepEqual(disposal.disposedBlobRefs, [disposable.ref]);
+  assert.deepEqual(blobs.readRef(tenantId, old.blobRef), standing.bytes);
+
+  const root = tempDir('authority-backup');
+  const backupDir = join(root, 'snapshot');
+  const ledgerPath = join(root, 'exported-heads.json');
+  const source = { databasePath: path, blobRoot: blobs.root, outDir: backupDir, ledgerPath, migrations, firstBackup: true, clock: deps.clock };
+  const expectedHistory = history();
+  const expectedReplacement = history(replacement);
+  const expectedHead = verifyChain(db, tenantId).head;
+  const manifest = await createBackup(source);
+  assert.equal(manifest.schema_version, migrations.length);
+  const verification = { backupDir, ledgerPath, migrations };
+  const snapshot = verifyBackup(verification);
+  const target = { databasePath: join(root, 'restored.db'), blobRoot: join(root, 'restored-blobs') };
+  assert.deepEqual(restoreBackup({ ...verification, ...target }), snapshot);
+
+  const restored = openDatabase({ path: target.databasePath });
+  try {
+    const copy = restored.forTenant(tenantId);
+    assert.deepEqual(verifyChain(restored, tenantId).head, expectedHead);
+    assert.deepEqual([...evidenceReviewHistory(copy, entity.entityId, submission.evidenceId)], expectedHistory);
+    assert.deepEqual([...evidenceReviewHistory(copy, entity.entityId, replacement.evidenceId)], expectedReplacement);
+    const recovered = openBlobStore({ root: target.blobRoot });
+    assert.deepEqual(recovered.readRef(tenantId, old.blobRef), standing.bytes);
+    assert.deepEqual(recovered.read(tenantId, amended.digest), amended.bytes);
+    assert.throws(() => recovered.readRef(vik.otherTenantEntity.tenantId, old.blobRef), /tenant/);
+  } finally {
+    restored.close();
+  }
+
+  const backupBlobs = openBlobStore({ root: join(backupDir, 'blobs') });
+  assert.equal(backupBlobs.dispose(tenantId, old.digest), true);
+  assert.throws(() => verifyBackup(verification), /required blob .* is missing/);
+  const missingTarget = { databasePath: join(root, 'missing.db'), blobRoot: join(root, 'missing-blobs') };
+  assert.throws(() => restoreBackup({ ...verification, ...missingTarget }), /required blob .* is missing/);
+  assert.equal(existsSync(missingTarget.databasePath), false);
+  assert.equal(existsSync(missingTarget.blobRoot), false);
+
+  assert.equal(blobs.dispose(tenantId, old.digest), true);
+  const incomplete = join(root, 'incomplete-snapshot');
+  await assert.rejects(createBackup({ ...source, outDir: incomplete }), /blob required by the database is missing/);
+  assert.equal(existsSync(incomplete), false);
 });

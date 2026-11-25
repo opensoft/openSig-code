@@ -1,5 +1,14 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Feature 002 T009/T010. Number after the staged authority registry migration.
+-- Feature 002 evidence intake. Number after the staged authority registry migration.
+
+-- Durable intent for new blob writes. A committed submission removes its
+-- marker in the same database transaction that publishes its receipt.
+CREATE TABLE authority_evidence_pending_blobs (
+  tenant_id TEXT NOT NULL,
+  digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  PRIMARY KEY (tenant_id, digest),
+  FOREIGN KEY (tenant_id) REFERENCES tenants (tenant_id)
+) STRICT;
 
 CREATE TABLE authority_evidence_submissions (
   tenant_id TEXT NOT NULL,

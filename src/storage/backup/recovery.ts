@@ -29,6 +29,7 @@ import { dirname, join, resolve } from 'node:path';
 
 import { openDatabase } from '../db/connection.ts';
 import { StorageError, StorageUsageError } from '../db/errors.ts';
+import type { Migration } from '../schema/migrations.ts';
 import { finalDirectoryOf, isStagingDirectory, MANIFEST_FILE, STAGED_MANIFEST_FILE } from './backup.ts';
 import { checkAbsolute, removeQuietly } from './files.ts';
 import {
@@ -94,7 +95,9 @@ function locate(dir: string, pending: PublishingRecord | undefined): { readonly 
 }
 
 /** Re-verify a staged backup and publish it (see the module comment). */
-export function completeStaged(dir: string, options: RecoveryOptions): CompletedStaged {
+export function completeStaged(
+  dir: string, options: RecoveryOptions & { readonly migrations?: readonly Migration[] },
+): CompletedStaged {
   checkAbsolute(dir, 'staged backup directory');
   const ledgerPath = checkAbsolute(options?.ledgerPath, 'ledger path');
   const io = withDefaultIo(options.io);
@@ -106,7 +109,7 @@ export function completeStaged(dir: string, options: RecoveryOptions): Completed
     }
     let manifest;
     try {
-      ({ manifest } = inspectBackupDirectory(where.current, session.document, stagedManifest ? STAGED_MANIFEST_FILE : MANIFEST_FILE));
+      ({ manifest } = inspectBackupDirectory(where.current, session.document, stagedManifest ? STAGED_MANIFEST_FILE : MANIFEST_FILE, options.migrations));
     } catch (error) {
       if (error instanceof RestoreRefusedError) throw new RecoveryRefusedError(`the staged backup does not verify: ${error.reasons.join('; ')}`, { cause: error });
       throw error;

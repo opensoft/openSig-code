@@ -385,8 +385,8 @@ export class FileBlobStore implements BlobStore {
   }
 
   /**
-   * Remove a blob (retention disposal only; the caller records the
-   * DisposalRecord). Returns false when the tenant has no such blob.
+   * Remove a blob selected by retention or recorded orphan recovery.
+   * Returns false when the tenant has no such blob.
    */
   dispose(tenantId: string, digest: string): boolean {
     checkTenantId(tenantId);

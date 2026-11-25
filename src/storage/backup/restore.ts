@@ -48,6 +48,7 @@ import { DEFAULT_MAX_BLOB_BYTES, MAX_BLOB_BYTES_LIMIT, openBlobStore, type FileB
 import { parseBlobRef } from '../blobs/refs.ts';
 import { openDatabase, type Database } from '../db/connection.ts';
 import { StorageError, StorageUsageError } from '../db/errors.ts';
+import type { Migration } from '../schema/migrations.ts';
 import { BACKUP_SCHEMA, BLOBS_DIRECTORY, DATABASE_FILE, hasStagedManifest, MANIFEST_FILE, requiredBlobRefs, STAGED_MANIFEST_FILE, type BackupManifest } from './backup.ts';
 import { checkAbsolute, copyPrivateFile, fileDigest, prepareEmptyDirectory, removeQuietly, syncDirectory } from './files.ts';
 import { isStagingDirectory } from './backup.ts';
@@ -93,6 +94,8 @@ export interface VerifyBackupOptions {
    * the exported-head ledger. Without this option a missing ledger is refused.
    */
   readonly firstRestore?: boolean;
+  /** Trusted migration set for storage configurations with staged migrations. Defaults to the installed chain. */
+  readonly migrations?: readonly Migration[];
 }
 
 export interface RestoreOptions extends VerifyBackupOptions {
@@ -182,11 +185,11 @@ interface Inspection {
 }
 
 /** Run every check against a staged copy of the backup database. */
-function inspect(db: Database, backupDir: string, manifest: BackupManifest, document: LedgerDocument, reasons: string[]): Inspection | undefined {
+function inspect(db: Database, backupDir: string, manifest: BackupManifest, document: LedgerDocument, reasons: string[], migrations?: readonly Migration[]): Inspection | undefined {
   const ledger = document.tenants;
   let schemaVersion = 0;
   try {
-    schemaVersion = db.checkSchema();
+    schemaVersion = db.checkSchema(migrations);
   } catch (error) {
     reasons.push(`database schema refused: ${(error as Error).message}`);
     return undefined;
@@ -215,15 +218,15 @@ function inspect(db: Database, backupDir: string, manifest: BackupManifest, docu
     if (listed !== undefined && !sameHead) {
       reasons.push(`tenant ${tenantId}: audit chain head differs from the manifest`);
     }
-    const digests = blobs.list(tenantId);
+    const digests = new Set(blobs.list(tenantId));
     for (const digest of digests) {
       if (blobs.check(tenantId, digest) !== 'ok') reasons.push(`tenant ${tenantId}: blob ${digest} failed verification`);
     }
     for (const ref of requiredBlobRefs(db, tenantId)) {
       const key = parseBlobRef(ref);
-      if (key.tenantId !== tenantId || !digests.includes(key.digest)) reasons.push(`tenant ${tenantId}: required blob ${ref} is missing`);
+      if (key.tenantId !== tenantId || !digests.has(key.digest)) reasons.push(`tenant ${tenantId}: required blob ${ref} is missing`);
     }
-    tenants.push({ tenant_id: tenantId, head: chain.head, events: chain.events, blobs: digests.length });
+    tenants.push({ tenant_id: tenantId, head: chain.head, events: chain.events, blobs: digests.size });
   }
   return { report: { schema_version: schemaVersion, tenants }, blobs, blobLimit: manifest.blob_max_bytes };
 }
@@ -234,7 +237,7 @@ function inspect(db: Database, backupDir: string, manifest: BackupManifest, docu
  * RestoreRefusedError (after closing and removing the staging copy) on any
  * problem.
  */
-function stageAndInspect(backupDir: string, document: LedgerDocument, staging: string, manifestFile: string): { readonly db: Database; readonly inspection: Inspection } {
+function stageAndInspect(backupDir: string, document: LedgerDocument, staging: string, manifestFile: string, migrations?: readonly Migration[]): { readonly db: Database; readonly inspection: Inspection } {
   const reasons: string[] = [];
   const manifest = readManifest(backupDir, reasons, manifestFile);
   if (manifest === undefined) throw new RestoreRefusedError(reasons);
@@ -252,7 +255,7 @@ function stageAndInspect(backupDir: string, document: LedgerDocument, staging: s
   let db: Database | undefined;
   try {
     db = openDatabase({ path: staging });
-    const inspection = inspect(db, backupDir, manifest, document, reasons);
+    const inspection = inspect(db, backupDir, manifest, document, reasons, migrations);
     if (inspection === undefined || reasons.length > 0) throw new RestoreRefusedError(reasons);
     return { db, inspection };
   } catch (error) {
@@ -280,10 +283,10 @@ function refuseStaging(backupDir: string): void {
  * --complete-staged re-verifies a staged backup with its staged manifest).
  * Returns the report and the manifest.
  */
-export function inspectBackupDirectory(backupDir: string, document: LedgerDocument, manifestFile: string = MANIFEST_FILE): { readonly report: RestoreReport; readonly manifest: BackupManifest } {
+export function inspectBackupDirectory(backupDir: string, document: LedgerDocument, manifestFile: string = MANIFEST_FILE, migrations?: readonly Migration[]): { readonly report: RestoreReport; readonly manifest: BackupManifest } {
   const scratch = mkdtempSync(join(tmpdir(), 'opensig-restore-check-'));
   try {
-    const { db, inspection } = stageAndInspect(backupDir, document, join(scratch, DATABASE_FILE), manifestFile);
+    const { db, inspection } = stageAndInspect(backupDir, document, join(scratch, DATABASE_FILE), manifestFile, migrations);
     db.close();
     const manifest = parseJson(readFileSync(join(backupDir, manifestFile), 'utf8')) as unknown as BackupManifest;
     return { report: inspection.report, manifest };
@@ -299,7 +302,7 @@ export function verifyBackup(options: VerifyBackupOptions): RestoreReport {
   refuseWhilePending(ledgerPath);
   refuseStaging(backupDir);
   const document = readLedgerDocument(ledgerPath, { allowMissing: options.firstRestore === true });
-  return inspectBackupDirectory(backupDir, document).report;
+  return inspectBackupDirectory(backupDir, document, MANIFEST_FILE, options.migrations).report;
 }
 
 /** Verify a backup, then restore it into a new database path and a new or empty blob root. */
@@ -325,7 +328,7 @@ export function restoreBackup(options: RestoreOptions): RestoreReport {
     const writeHeads = session !== undefined && !session.existed;
     const document = session === undefined ? readLedgerDocument(ledgerPath, { allowMissing: options.firstRestore === true }) : session.document;
     const staging = join(dirname(databasePath), `.${randomBytes(12).toString('hex')}.restoring`);
-    const { db, inspection } = stageAndInspect(backupDir, document, staging, MANIFEST_FILE);
+    const { db, inspection } = stageAndInspect(backupDir, document, staging, MANIFEST_FILE, options.migrations);
     let createdRoot = false;
     let preparedRoot = false;
     let placed = false;

@@ -8,7 +8,8 @@ import { AuditWriter } from '../../storage/audit/index.ts';
 import type { BlobStore } from '../../storage/blobs/index.ts';
 import type { Database } from '../../storage/db/index.ts';
 import {
-  AUTHORITY_DOCX, AUTHORITY_EVIDENCE_TYPES, AUTHORITY_PDF, findUploadReplay, insertEvidenceSubmission,
+  AUTHORITY_DOCX, AUTHORITY_EVIDENCE_TYPES, AUTHORITY_PDF, AUTHORITY_PENDING_BLOBS,
+  findUploadReplay, insertEvidenceSubmission,
   type AuthorityMediaType, type EvidenceSubmission,
 } from '../../storage/repositories/authority-evidence.ts';
 import { IDEMPOTENCY_KEY_PATTERN, idempotencyRequestDigest } from '../../storage/repositories/idempotency.ts';
@@ -143,23 +144,31 @@ export async function submitAuthorityEvidence(
     return { ok: false, status: 422, code: 'invalid_request' };
   }
 
-  return db.transaction(() => {
-    const replay = existing();
-    if (replay) return replay;
-    const submittedAt = clock().toISOString();
-    // A SQL failure can leave a complete, unreferenced blob for orphan recovery.
-    // Deleting it here could race with another submission of the same bytes.
-    const blob = blobs.put(entity.tenantId, bytes, { expectedDigest: digest });
-    const submission: EvidenceSubmission = {
-      id: randomUUID(), entityId: entity.entityId, submitterRef: actor, evidenceType, mediaType,
-      submittedAt, byteCount: bytes.length, digest, blobRef: blob.ref, origin: { kind: 'upload' },
-      operationKeyDigest: keyDigest, requestDigest,
-    };
-    insertEvidenceSubmission(store, submission);
-    new AuditWriter(db, { clock: () => new Date(submittedAt) }).append(entity.tenantId, {
-      type: 'authority.evidence_submitted', actor: { kind: 'human-operator', ref: actor }, subjectDigest: digest,
-      metadata: { entity_id: entity.entityId, submission_id: submission.id, evidence_kind: evidenceType, origin: 'upload', byte_count: bytes.length },
+  // Commit a marker before any transaction can introduce new bytes. A crash
+  // or rollback after the write then leaves recoverable intent.
+  for (;;) {
+    const result = db.transaction(() => {
+      const replay = existing();
+      if (replay) return replay;
+      if (!store.get(AUTHORITY_PENDING_BLOBS, { digest }) && blobs.check(entity.tenantId, digest) === 'missing') {
+        store.insert(AUTHORITY_PENDING_BLOBS, { digest });
+        return undefined;
+      }
+      const submittedAt = clock().toISOString();
+      const blob = blobs.put(entity.tenantId, bytes, { expectedDigest: digest });
+      const submission: EvidenceSubmission = {
+        id: randomUUID(), entityId: entity.entityId, submitterRef: actor, evidenceType, mediaType,
+        submittedAt, byteCount: bytes.length, digest, blobRef: blob.ref, origin: { kind: 'upload' },
+        operationKeyDigest: keyDigest, requestDigest,
+      };
+      insertEvidenceSubmission(store, submission);
+      new AuditWriter(db, { clock: () => new Date(submittedAt) }).append(entity.tenantId, {
+        type: 'authority.evidence_submitted', actor: { kind: 'human-operator', ref: actor }, subjectDigest: digest,
+        metadata: { entity_id: entity.entityId, submission_id: submission.id, evidence_kind: evidenceType, origin: 'upload', byte_count: bytes.length },
+      });
+      store.delete(AUTHORITY_PENDING_BLOBS, { digest });
+      return uploadReceipt(submission, false);
     });
-    return uploadReceipt(submission, false);
-  });
+    if (result) return result;
+  }
 }

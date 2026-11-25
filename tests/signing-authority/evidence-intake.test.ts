@@ -15,8 +15,9 @@ import { openBlobStore } from '../../src/storage/blobs/index.ts';
 import { openDatabase } from '../../src/storage/db/index.ts';
 import { insertAuthorityEntity } from '../../src/storage/repositories/authority-entities.ts';
 import {
-  appendEvidenceReview, evidenceReviewHistory, readEvidenceSubmission, type EvidenceReview,
+  appendEvidenceReview, AUTHORITY_PENDING_BLOBS, evidenceReviewHistory, readEvidenceSubmission, type EvidenceReview,
 } from '../../src/storage/repositories/authority-evidence.ts';
+import { recoverAuthorityOrphanBlobs } from '../../src/storage/retention/index.ts';
 import { loadMigrations, sha256Hex } from '../../src/storage/schema/migrations.ts';
 import { ALPHA, alphaTenantRow, authInput, bearer, cleanup, tempDir, tenantDatabase } from '../server/support.mjs';
 import { createViktoryFixtures } from './fixtures/viktory.ts';
@@ -240,6 +241,7 @@ test('[AI-UPLOAD-03] revoked grant or failed audit prevents a reviewable submiss
     await assert.rejects(submitAuthorityEvidence(deps, request()), /test audit write failed/);
     assert.equal(store.count('authority_evidence_submissions'), 0);
     assert.equal(store.count('audit_events'), 0);
+    assert.equal(store.count(AUTHORITY_PENDING_BLOBS), 1);
     raw.exec('DROP TRIGGER test_fail_audit');
   } finally {
     raw.close();
@@ -247,6 +249,50 @@ test('[AI-UPLOAD-03] revoked grant or failed audit prevents a reviewable submiss
   const rerun = await submitAuthorityEvidence(deps, request());
   assert.equal(rerun.ok, true);
   assert.equal(rerun.replayed, false);
+  assert.equal(store.count(AUTHORITY_PENDING_BLOBS), 0);
   assert.equal(store.count('authority_evidence_submissions'), 1);
   assert.equal(store.count('audit_events'), 1);
+});
+
+test('recover only this tenant’s recorded failed evidence writes after reopening', async (t) => {
+  const { deps, db, path, request, store, testChain } = openWorld(t);
+  const initial = await submitAuthorityEvidence(deps, request());
+  assert.equal(initial.ok, true);
+  const shared = deps.blobs.put(tenantId, Buffer.from('untracked synthetic bytes'));
+  const sameBytesOtherTenant = deps.blobs.put(otherTenant, amended.bytes);
+  const missing = sha256Hex('synthetic interruption before publication');
+  db.transaction(() => {
+    store.insert(AUTHORITY_PENDING_BLOBS, { digest: missing });
+    store.insert(AUTHORITY_PENDING_BLOBS, { digest: document.digest });
+    db.forTenant(otherTenant).insert(AUTHORITY_PENDING_BLOBS, { digest: sameBytesOtherTenant.digest });
+  });
+  const raw = new DatabaseSync(path);
+  try {
+    raw.exec("CREATE TRIGGER test_fail_orphan_audit BEFORE INSERT ON audit_events WHEN NEW.type = 'authority.evidence_submitted' BEGIN SELECT RAISE(ABORT, 'synthetic orphan failure'); END");
+    await assert.rejects(submitAuthorityEvidence(deps, request({
+      operationKey: 'authority-upload-orphan-001', chunks: [amended.bytes],
+    })), /synthetic orphan failure/);
+    assert.equal(store.count(AUTHORITY_PENDING_BLOBS), 3);
+    assert.equal(deps.blobs.check(tenantId, amended.digest), 'ok');
+    assert.equal(store.count('authority_evidence_submissions'), 1);
+    raw.exec('DROP TRIGGER test_fail_orphan_audit');
+  } finally {
+    raw.close();
+  }
+  db.close();
+  const reopened = openDatabase({ path });
+  try {
+    assert.equal(reopened.checkSchema(testChain), testChain.length);
+    assert.equal(recoverAuthorityOrphanBlobs(reopened, deps.blobs, tenantId, new Date(now)), 1);
+    assert.equal(recoverAuthorityOrphanBlobs(reopened, deps.blobs, tenantId, new Date(now)), 0);
+    assert.equal(reopened.forTenant(tenantId).count(AUTHORITY_PENDING_BLOBS), 0);
+    assert.equal(reopened.forTenant(otherTenant).count(AUTHORITY_PENDING_BLOBS), 1);
+    assert.equal(deps.blobs.check(tenantId, amended.digest), 'missing');
+    assert.equal(deps.blobs.check(tenantId, document.digest), 'ok');
+    assert.equal(deps.blobs.check(tenantId, shared.digest), 'ok');
+    assert.equal(deps.blobs.check(otherTenant, amended.digest), 'ok');
+    assert.equal(verifyChain(reopened, tenantId).ok, true);
+  } finally {
+    reopened.close();
+  }
 });

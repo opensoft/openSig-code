@@ -54,7 +54,8 @@ import { DEFAULT_MAX_BLOB_BYTES, MAX_BLOB_BYTES_LIMIT, openBlobStore } from '../
 import { parseBlobRef } from '../blobs/refs.ts';
 import { openDatabase, type Database } from '../db/connection.ts';
 import { StorageError, StorageUsageError } from '../db/errors.ts';
-import { BLOB_REFERENCE_COLUMNS, ReferenceProtection } from '../retention/index.ts';
+import { ReferenceProtection } from '../retention/index.ts';
+import type { Migration } from '../schema/migrations.ts';
 import { checkAbsolute, fileDigest, removeQuietly, syncDirectory, writePrivateFile } from './files.ts';
 import {
   LedgerSession,
@@ -116,6 +117,8 @@ export interface CreateBackupOptions {
    * default). Recorded in the manifest; a larger blob refuses the backup.
    */
   readonly maxBlobBytes?: number;
+  /** Trusted migration set for storage configurations with staged migrations. Defaults to the installed chain. */
+  readonly migrations?: readonly Migration[];
   /** Internal seam for failure injection in tests; never exposed by the CLI. */
   readonly io?: Partial<LedgerIo>;
 }
@@ -156,16 +159,7 @@ function stagingDirectoryFor(final: string): string {
  * the keyset iterator.
  */
 export function requiredBlobRefs(db: Database, tenantId: string): Set<string> {
-  const store = db.forTenant(tenantId);
-  const protection = new ReferenceProtection(store);
-  const required = new Set<string>();
-  for (const { table, column, kind } of BLOB_REFERENCE_COLUMNS) {
-    for (const row of store.iterate(table)) {
-      const ref = row[column];
-      if (typeof ref === 'string' && protection.protects(String(row['envelope_id']), kind)) required.add(ref);
-    }
-  }
-  return required;
+  return new Set(new ReferenceProtection(db.forTenant(tenantId)).requiredRefs());
 }
 
 /** Why a chain checked against the ledger's head failed, for the refusal message. */
@@ -239,7 +233,7 @@ export async function createBackup(options: CreateBackupOptions): Promise<Backup
       let next: LedgerDocument;
       const snapshot = openDatabase({ path: databaseFile });
       try {
-        schemaVersion = snapshot.checkSchema();
+        schemaVersion = snapshot.checkSchema(options.migrations);
         const sourceBlobs = openBlobStore({ root: blobRoot, maxBytes: maxBlobBytes });
         const blobDirectory = join(staging, BLOBS_DIRECTORY);
         mkdirSync(blobDirectory, { mode: 0o700 });

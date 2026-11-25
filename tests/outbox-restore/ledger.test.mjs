@@ -969,7 +969,8 @@ test("[OR-21] the required-blob set is T029's reference-protection predicate: an
 
   // One rule: backup imports the predicate and keeps no disposal logic of its own.
   const source = readFileSync(join(REPO_ROOT, 'src', 'storage', 'backup', 'backup.ts'), 'utf8');
-  assert.match(source, /import \{[^}]*\bBLOB_REFERENCE_COLUMNS\b[^}]*\bReferenceProtection\b[^}]*\} from '\.\.\/retention\/index\.ts'/);
+  assert.match(source, /import \{[^}]*\bReferenceProtection\b[^}]*\} from '\.\.\/retention\/index\.ts'/);
+  assert.match(source, /new ReferenceProtection\([^\r\n]+\)\.requiredRefs\(\)/, 'backup delegates required-reference enumeration');
   for (const forbidden of ['disposal_records', 'retention.disposed', 'disposed_blob_refs', 'kept_blob_refs']) {
     assert.equal(source.includes(forbidden), false, `backup.ts has no ${forbidden} logic`);
   }

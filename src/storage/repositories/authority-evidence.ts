@@ -7,6 +7,8 @@ export const AUTHORITY_EVIDENCE_TYPES = [
   'bylaws', 'operating_agreement', 'amendment', 'formation', 'appointment', 'resolution', 'corroboration',
 ] as const satisfies readonly AuthorityEvidenceType[];
 
+export const AUTHORITY_PENDING_BLOBS = 'authority_evidence_pending_blobs';
+
 export const AUTHORITY_PDF = 'application/pdf';
 export const AUTHORITY_DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 export type AuthorityMediaType = typeof AUTHORITY_PDF | typeof AUTHORITY_DOCX;

@@ -115,6 +115,15 @@ export class TenantStore {
     this.tenantId = tenantId;
   }
 
+  /** Check whether a known tenant-scoped table has been installed by a migration. */
+  hasTable(name: string): boolean {
+    if (tablePolicy(name) === undefined) throw new StorageUsageError('unknown table: ' + JSON.stringify(name));
+    const table = this.#executor.table(name);
+    if (table === undefined) return false;
+    if (!table.columns.has(TENANT_COLUMN)) throw new StorageUsageError('table ' + name + ' has no tenant_id column');
+    return true;
+  }
+
   #table(name: string): ResolvedTable {
     const policy = tablePolicy(name);
     const info = policy === undefined ? undefined : this.#executor.table(name);

@@ -131,10 +131,10 @@ export interface RetentionRun {
 
 const ARTIFACT_REF_COLUMNS = ['pdf_blob_ref', 'evidence_blob_ref', 'package_blob_ref'] as const;
 
-/** Whether a referencing row is a document revision or a final artifact. */
+/** Whether an envelope reference is a document revision or a final artifact. */
 export type ReferenceKind = 'document' | 'artifact';
 
-/** Every column that references a blob, with the kind of reference it is. */
+/** Envelope columns that reference a blob, with the kind of reference. */
 export const BLOB_REFERENCE_COLUMNS: readonly { readonly table: string; readonly column: string; readonly kind: ReferenceKind }[] = Object.freeze([
   Object.freeze({ table: 'document_revisions', column: 'blob_ref', kind: 'document' as const }),
   ...ARTIFACT_REF_COLUMNS.map((column) => Object.freeze({ table: 'final_artifacts', column, kind: 'artifact' as const })),
@@ -152,6 +152,8 @@ export interface DisposalContext {
   readonly kind: DisposalKind;
   readonly scope: RetentionScope | undefined;
 }
+
+type ReferenceContext = DisposalContext | { readonly kind: 'orphan-collection' };
 
 /** How referenced() judges FinalizationAttemptBlob records (request #59 (7)). */
 export interface ProtectionOptions {
@@ -187,7 +189,9 @@ function hasRetentionDisposal(store: TenantStore, envelopeId: string): boolean {
  * - with a disposal context, that disposal's envelope counts as having given
  *   up what the disposal gives up (a retention disposal: its documents, and
  *   its final artifacts for scope 'all'), and for an orphan collection every
- *   final artifact protects.
+ *   final artifact protects;
+ * - an authority submission always protects its immutable bytes, including
+ *   when its review history marks a later version as current.
  * Orphan-collection records never make an envelope give anything up. With
  * `options.attempts`, referenced() also reads FinalizationAttemptBlob records
  * (see the header). An instance caches per envelope; use one instance per
@@ -195,12 +199,12 @@ function hasRetentionDisposal(store: TenantStore, envelopeId: string): boolean {
  */
 export class ReferenceProtection {
   readonly #store: TenantStore;
-  readonly #context: DisposalContext | undefined;
+  readonly #context: ReferenceContext | undefined;
   readonly #cache = new Map<string, GivenUp>();
   readonly #attemptsNow: Date | (() => Date) | undefined;
   #instant: Date | undefined = undefined;
 
-  constructor(store: TenantStore, context?: DisposalContext, options: ProtectionOptions = {}) {
+  constructor(store: TenantStore, context?: ReferenceContext, options: ProtectionOptions = {}) {
     this.#store = store;
     this.#context = context;
     this.#attemptsNow = options.attempts?.now;
@@ -250,13 +254,29 @@ export class ReferenceProtection {
     return kind === 'document' ? !givenUp.documents : !givenUp.artifacts;
   }
 
-  /** True while any row that still protects `ref` references it (every row is read), or, with `attempts`, an attempt record protects it. */
-  referenced(ref: string): boolean {
-    for (const { table, column, kind } of BLOB_REFERENCE_COLUMNS) {
-      for (const row of this.#store.iterate(table, { [column]: ref })) {
-        if (this.protects(String(row['envelope_id']), kind)) return true;
+  *#references(ref?: string): IterableIterator<string> {
+    const authority = 'authority_evidence_submissions';
+    if (this.#store.hasTable(authority)) {
+      for (const row of this.#store.iterate(authority, ref === undefined ? {} : { blob_ref: ref })) {
+        yield String(row['blob_ref']);
       }
     }
+    for (const { table, column, kind } of BLOB_REFERENCE_COLUMNS) {
+      for (const row of this.#store.iterate(table, ref === undefined ? {} : { [column]: ref })) {
+        const value = row[column];
+        if (typeof value === 'string' && this.protects(String(row['envelope_id']), kind)) yield value;
+      }
+    }
+  }
+
+  /** Committed references that backup and restore must verify. */
+  requiredRefs(): IterableIterator<string> {
+    return this.#references();
+  }
+
+  /** Check committed rows, then any protected finalization attempts. */
+  referenced(ref: string): boolean {
+    for (const _ref of this.#references(ref)) return true;
     return this.#attemptProtects(ref);
   }
 }

@@ -24,3 +24,4 @@ export {
   type RetentionRun,
   type RetentionServiceOptions,
 } from './service.ts';
+export { recoverAuthorityOrphanBlobs } from './orphans.ts';

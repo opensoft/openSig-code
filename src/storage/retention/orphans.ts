@@ -28,15 +28,18 @@
 // end; the next run passes `next` back. Attempt records are never deleted, so
 // a run that always started at the first envelope would never reach the rest.
 //
-// Not covered here (row UPLOAD-ORPHAN): upload blobs whose revision record was
+// Legacy envelope uploads (row UPLOAD-ORPHAN) whose revision record was
 // refused have no record to select by, and T028's store exposes no blob time
 // for a grace period; T024 documents them until a ruled path exists.
+// Authority intake records its own recoverable write intents below.
 
 import type { AuditWriter } from '../audit/writer.ts';
 import type { BlobStore } from '../blobs/file-store.ts';
+import { blobRef } from '../blobs/refs.ts';
 import type { Database } from '../db/connection.ts';
 import { StorageUsageError } from '../db/errors.ts';
 import type { TenantStore } from '../db/tenant-store.ts';
+import { AUTHORITY_PENDING_BLOBS } from '../repositories/authority-evidence.ts';
 import { attemptBlobsOfRef, attemptCollectable, listAttemptBlobs, type AttemptBlobRecord } from '../repositories/jobs.ts';
 import { BlobDisposer, ReferenceProtection, type DisposalOutcome } from './service.ts';
 
@@ -139,4 +142,29 @@ export class OrphanCollector {
     }
     return { tenantId, disposals, next };
   }
+}
+
+/**
+ * Recover uncommitted evidence writes recorded by intake. Run while service
+ * writers and backups are stopped: legacy document uploads can publish a
+ * content-addressed file before their database transaction starts.
+ */
+export function recoverAuthorityOrphanBlobs(
+  db: Database, blobs: BlobStore, tenantId: string, now: Date,
+): number {
+  const store = db.forTenant(tenantId);
+  if (!store.hasTable(AUTHORITY_PENDING_BLOBS)) return 0;
+  if (!(now instanceof Date) || Number.isNaN(now.getTime())) throw new StorageUsageError('the recovery instant is not a valid date');
+  let removed = 0;
+  for (const row of store.iterate(AUTHORITY_PENDING_BLOBS)) {
+    const digest = String(row['digest']);
+    removed += db.transaction(() => {
+      if (!store.get(AUTHORITY_PENDING_BLOBS, { digest })) return 0;
+      const protection = new ReferenceProtection(store, { kind: 'orphan-collection' }, { attempts: { now } });
+      const deleted = !protection.referenced(blobRef(tenantId, digest)) && blobs.dispose(tenantId, digest);
+      store.delete(AUTHORITY_PENDING_BLOBS, { digest });
+      return deleted ? 1 : 0;
+    });
+  }
+  return removed;
 }
