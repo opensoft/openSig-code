@@ -47,14 +47,17 @@ CREATE TABLE authority_evidence_reviews (
   effective_until TEXT CHECK (effective_until GLOB '[0-9][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z' AND effective_until > effective_from),
   notes TEXT CHECK (length(notes) <= 4000),
   replacement_submission_id TEXT,
+  replacement_review_revision INTEGER,
   CHECK ((corroboration_source IS NULL) = (corroboration_ref IS NULL)),
   CHECK (disposition <> 'verified' OR (corroboration_ref IS NOT NULL AND effective_from IS NOT NULL)),
   CHECK (effective_until IS NULL OR effective_from IS NOT NULL),
   CHECK ((disposition = 'superseded') = (replacement_submission_id IS NOT NULL)),
+  CHECK ((replacement_submission_id IS NULL) = (replacement_review_revision IS NULL)),
   CHECK (replacement_submission_id IS NULL OR replacement_submission_id <> submission_id),
   PRIMARY KEY (tenant_id, entity_id, submission_id, revision),
   FOREIGN KEY (tenant_id, entity_id, submission_id) REFERENCES authority_evidence_submissions (tenant_id, entity_id, id),
-  FOREIGN KEY (tenant_id, entity_id, replacement_submission_id) REFERENCES authority_evidence_submissions (tenant_id, entity_id, id)
+  FOREIGN KEY (tenant_id, entity_id, replacement_submission_id, replacement_review_revision)
+    REFERENCES authority_evidence_reviews (tenant_id, entity_id, submission_id, revision)
 ) STRICT;
 
 CREATE TRIGGER authority_evidence_submissions_no_replace BEFORE INSERT ON authority_evidence_submissions

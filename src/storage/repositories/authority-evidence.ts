@@ -45,6 +45,7 @@ export interface EvidenceReview {
   readonly effectiveUntil?: string;
   readonly notes?: string;
   readonly replacementSubmissionId?: AuthorityEvidenceId;
+  readonly replacementReviewRevision?: AuthorityReviewRevision;
 }
 
 function text(row: Row, column: string): string {
@@ -117,22 +118,37 @@ export function appendEvidenceReview(store: TenantStore, entityId: AuthorityEnti
     corroboration_source: review.corroborationSource ?? null, corroboration_ref: review.corroborationRef ?? null,
     effective_from: review.effectiveFrom ?? null, effective_until: review.effectiveUntil ?? null,
     notes: review.notes ?? null, replacement_submission_id: review.replacementSubmissionId ?? null,
+    replacement_review_revision: review.replacementReviewRevision ?? null,
   });
   return revision;
 }
 
+export type RecordedEvidenceReview = EvidenceReview & { readonly revision: AuthorityReviewRevision };
+
+function recordedReview(row: Row): RecordedEvidenceReview {
+  const disposition = text(row, 'disposition');
+  if (disposition !== 'needs_evidence' && disposition !== 'verified' && disposition !== 'rejected' && disposition !== 'superseded') {
+    throw new StorageUsageError('invalid authority review disposition');
+  }
+  return {
+    ...readReviewDetails(row),
+    revision: number(row, 'revision'), expectedRevision: number(row, 'expected_revision'),
+    reviewerRef: text(row, 'reviewer_ref'), reviewedAt: text(row, 'reviewed_at'), disposition,
+    ...(row.replacement_review_revision === null ? {} : { replacementReviewRevision: number(row, 'replacement_review_revision') }),
+  };
+}
+
+export function latestEvidenceReview(store: TenantStore, entityId: AuthorityEntityId, id: AuthorityEvidenceId): RecordedEvidenceReview | undefined {
+  const [row] = store.list('authority_evidence_reviews', { entity_id: entityId, submission_id: id }, {
+    orderBy: [['revision', 'desc']], limit: 1,
+  });
+  return row && recordedReview(row);
+}
+
 /** Iterate exact decisions in order without discarding earlier review records. */
-export function* evidenceReviewHistory(store: TenantStore, entityId: AuthorityEntityId, id: AuthorityEvidenceId): IterableIterator<EvidenceReview & { readonly revision: AuthorityReviewRevision }> {
+export function* evidenceReviewHistory(store: TenantStore, entityId: AuthorityEntityId, id: AuthorityEvidenceId): IterableIterator<RecordedEvidenceReview> {
   for (const row of store.iterate('authority_evidence_reviews', { entity_id: entityId, submission_id: id }, { orderBy: [['revision', 'asc']] })) {
-    const disposition = text(row, 'disposition');
-    if (disposition !== 'needs_evidence' && disposition !== 'verified' && disposition !== 'rejected' && disposition !== 'superseded') {
-      throw new StorageUsageError('invalid authority review disposition');
-    }
-    yield {
-      revision: number(row, 'revision'), expectedRevision: number(row, 'expected_revision'),
-      reviewerRef: text(row, 'reviewer_ref'), reviewedAt: text(row, 'reviewed_at'), disposition,
-      ...readReviewDetails(row),
-    };
+    yield recordedReview(row);
   }
 }
 
