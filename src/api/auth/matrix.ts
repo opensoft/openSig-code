@@ -55,11 +55,23 @@ export const ROLE_MATRIX = Object.freeze({
 
 export type OperationId = keyof typeof ROLE_MATRIX;
 
+// Feature 002 routes have their own contract. Preserve the Feature 001 role matrix.
+export const AUTHORITY_ROLE_MATRIX = Object.freeze({
+  listAuthoritySubmissions: entry(['sender', 'tenant_admin'], ['authority:read']),
+  submitAuthorityEvidence: entry(['sender', 'tenant_admin'], ['authority:submit']),
+  reviewAuthorityEvidence: entry(['sender', 'tenant_admin'], ['authority:review']),
+  readPrivateAuthorityEvidence: entry(['sender', 'tenant_admin'], ['authority:read']),
+});
+
+export type AuthorityOperationId = keyof typeof AUTHORITY_ROLE_MATRIX;
+
+
 export type Scheme = 'operator' | 'recipient' | 'anonymous';
 
 export type AuthorizationResult = { ok: true } | { ok: false; status: 401 | 403; code: 'unauthenticated' | 'forbidden' };
 
 function lookup(operationId: string): MatrixEntry {
+  if (Object.hasOwn(AUTHORITY_ROLE_MATRIX, operationId)) return AUTHORITY_ROLE_MATRIX[operationId as AuthorityOperationId];
   if (!Object.hasOwn(ROLE_MATRIX, operationId)) throw new TypeError(`unknown operation: ${operationId}`);
   return ROLE_MATRIX[operationId as OperationId];
 }
@@ -78,6 +90,9 @@ export function authorize(operationId: string, principal: OperatorPrincipal | nu
   const scheme = operationScheme(operationId);
   if (scheme === 'anonymous') return { ok: true };
   if (scheme === 'recipient' || principal === null) return { ok: false, status: 401, code: 'unauthenticated' };
+  if (Object.hasOwn(AUTHORITY_ROLE_MATRIX, operationId) && (principal.scheme !== 'operator' || principal.kind !== 'human-operator')) {
+    return { ok: false, status: 403, code: 'forbidden' };
+  }
   const hasRole = principal.roles.some((role) => required.roles.includes(role));
   const hasScopes = required.scopes.every((scope) => principal.scopes.includes(scope));
   if (!hasRole || !hasScopes) return { ok: false, status: 403, code: 'forbidden' };

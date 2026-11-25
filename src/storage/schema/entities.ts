@@ -74,6 +74,13 @@ export const TABLES: Readonly<Record<string, TablePolicy>> = Object.freeze({
   finalization_attempt_blobs: { entity: 'FinalizationAttemptBlob', mutability: 'immutable', writer: 'store' },
 });
 
+/** Policies for the staged authority migration. Add these to TABLES when it receives its version. */
+const PENDING_AUTHORITY_TABLES: Readonly<Record<string, TablePolicy>> = Object.freeze({
+  authority_entities: { entity: 'AuthorityEntity', mutability: 'immutable', writer: 'store' },
+  authority_registry_observations: { entity: 'AuthorityRegistryObservation', mutability: 'immutable', writer: 'store' },
+  authority_entity_grants: { entity: 'AuthorityEntityGrant', mutability: 'mutable', writer: 'store' },
+});
+
 /**
  * Entities that the data model defines as derived rather than stored. Each
  * value says where the entity's data is persisted instead.
@@ -98,5 +105,6 @@ export function entityTables(): ReadonlyMap<string, readonly string[]> {
 }
 
 export function tablePolicy(table: string): TablePolicy | undefined {
-  return Object.hasOwn(TABLES, table) ? TABLES[table] : undefined;
+  if (Object.hasOwn(TABLES, table)) return TABLES[table];
+  return Object.hasOwn(PENDING_AUTHORITY_TABLES, table) ? PENDING_AUTHORITY_TABLES[table] : undefined;
 }
