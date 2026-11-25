@@ -79,6 +79,8 @@ const PENDING_AUTHORITY_TABLES: Readonly<Record<string, TablePolicy>> = Object.f
   authority_entities: { entity: 'AuthorityEntity', mutability: 'immutable', writer: 'store' },
   authority_registry_observations: { entity: 'AuthorityRegistryObservation', mutability: 'immutable', writer: 'store' },
   authority_entity_grants: { entity: 'AuthorityEntityGrant', mutability: 'mutable', writer: 'store' },
+  authority_evidence_submissions: { entity: 'AuthorityEvidenceSubmission', mutability: 'immutable', writer: 'store' },
+  authority_evidence_reviews: { entity: 'AuthorityEvidenceReview', mutability: 'immutable', writer: 'store' },
 });
 
 /**
