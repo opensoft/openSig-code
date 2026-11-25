@@ -120,6 +120,8 @@ import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { ARTIFACT_API, ArtifactApi } from '../api/artifacts/index.ts';
+import { AUTHORITY_INTAKE, type AuthorityIntake } from '../api/authority/intake.ts';
+import type { CorroborationResolver } from '../domain/authority/review.ts';
 import { loadOperatorAuthConfig } from '../api/auth/config.ts';
 import { createOperatorAuthenticator, type OperatorAuthenticator } from '../api/auth/operator.ts';
 import { ENVELOPE_API, EnvelopeApi } from '../api/envelopes/api.ts';
@@ -129,7 +131,7 @@ import { APPROVAL_API, ApprovalApi } from '../api/recipients/approval.ts';
 import { RecipientCeremony } from '../api/recipients/ceremony.ts';
 import { ChallengeKeyError, loadChallengeKey, type ChallengeKey } from '../api/recipients/codes.ts';
 import { RECIPIENT_CEREMONY } from '../api/recipients/handlers.ts';
-import { ROUTES, type RouteDefinition } from '../api/routes.ts';
+import { AUTHORITY_ROUTES, ROUTES, type RouteDefinition } from '../api/routes.ts';
 import { ExpirySweeper, type ExpirySweepReport } from '../jobs/expiry.ts';
 import { FinalizationRunner, type FinalizationRunnerOptions } from '../jobs/finalize.ts';
 import { createNotifierFromConfig, loadNotificationConfig, NotificationError, type Notifier } from '../notifications/index.ts';
@@ -137,7 +139,7 @@ import { parseOrphans, parseServicePlan, parseStopsPastCap, type ServicePlan } f
 import { AuditWriter } from '../storage/audit/index.ts';
 import { openBlobStore, type BlobStore } from '../storage/blobs/index.ts';
 import { DEFAULT_BUSY_TIMEOUT_MS, openDatabase, type Database } from '../storage/db/index.ts';
-import { loadMigrations } from '../storage/schema/migrations.ts';
+import { loadMigrations, type Migration } from '../storage/schema/migrations.ts';
 import { openTenantPolicy, type TenantPolicySource } from './tenants.ts';
 import { createApp, createAppServer, type App } from './app.ts';
 import { BODY_MIN_BYTES_PER_SECOND, loadServerConfig, loopbackOrigin, PDF_BODY_LIMIT, ServerConfigError, type ServerConfig } from './config.ts';
@@ -149,6 +151,7 @@ import type { StaticHandler } from './types.ts';
 export interface Composition {
   /** The registry every listener serves: ROUTES, with the T008, T034 and T010 maps installed. */
   readonly routes: readonly RouteDefinition[];
+  readonly authority: AuthorityIntake | null;
   readonly db: Database;
   readonly blobs: BlobStore;
   readonly notifier: Notifier;
@@ -232,6 +235,10 @@ export interface StartOptions {
    * DIST-DIR, request #34).
    */
   readonly distDir?: string;
+  /** Trusted staged migration set for isolated benches. Defaults to the installed chain. */
+  readonly migrations?: readonly Migration[];
+  /** Server-owned corroboration provider. Without one, verification fails closed. */
+  readonly authorityCorroboration?: CorroborationResolver;
 }
 
 export interface RunningServer {
@@ -311,7 +318,7 @@ interface OperatorAuth {
   readonly tenants: TenantPolicySource | null;
 }
 
-function loadAuthenticator(config: ServerConfig, logger: Logger): OperatorAuth {
+function loadAuthenticator(config: ServerConfig, logger: Logger, migrations: readonly Migration[]): OperatorAuth {
   if (config.operatorAuthFile === null) {
     logger.warn('operator_auth_not_configured', { effect: 'every operator request is 401' });
     logger.info('operator_auth', { configured: false, policy: 'not-configured' });
@@ -324,19 +331,23 @@ function loadAuthenticator(config: ServerConfig, logger: Logger): OperatorAuth {
     throw new ServerConfigError('OPENSIG_OPERATOR_AUTH_FILE is not a readable JSON file');
   }
   const authConfig = loadOperatorAuthConfig(parsed);
-  const tenants = openTenantPolicy(config.database, authConfig);
+  const tenants = openTenantPolicy(config.database, authConfig, migrations);
   const authenticator = createOperatorAuthenticator(authConfig, { tenantPolicy: tenants.policy });
   logger.info('operator_auth', { configured: true, policy: authenticator.policy, policy_source: 'tenants-table', tenants: tenants.tenantIds });
   return { authenticator, tenants };
 }
 
 /** T035's static handler, when src/server/static.ts exists; `distDir` reaches it only when a test set it (DIST-DIR). */
-async function loadStaticHandler(config: ServerConfig, distDir: string | undefined): Promise<StaticHandler | null> {
+async function loadStaticHandler(config: ServerConfig, distDir: string | undefined, authorityEnabled: boolean): Promise<StaticHandler | null> {
   const url = new URL('./static.ts', import.meta.url);
   if (!existsSync(fileURLToPath(url))) return null;
-  const module = (await import(url.href)) as { createStaticHandler?: (options: { config: ServerConfig; distDir?: string }) => StaticHandler };
+  const module = (await import(url.href)) as { createStaticHandler?: (options: { config: ServerConfig; distDir?: string; authorityEnabled?: boolean }) => StaticHandler };
   if (typeof module.createStaticHandler !== 'function') return null;
-  return module.createStaticHandler(distDir === undefined ? { config } : { config, distDir });
+  return module.createStaticHandler({
+    config,
+    ...(distDir === undefined ? {} : { distDir }),
+    ...(authorityEnabled ? { authorityEnabled: true } : {}),
+  });
 }
 
 function prepareSocketPath(path: string): void {
@@ -388,7 +399,7 @@ function loadKey(path: string | null): ChallengeKey {
 }
 
 /** The service database: configured, existing (never created here) and migrated to the current schema. */
-function openServiceDatabase(path: string | null): Database {
+function openServiceDatabase(path: string | null, migrations: readonly Migration[]): Database {
   if (path === null) throw new ServerConfigError('the service database is required: set OPENSIG_DATABASE (or OPENSIG_DATA_DIR)');
   if (!existsSync(path)) throw new ServerConfigError('the database named by OPENSIG_DATABASE does not exist');
   let db: Database;
@@ -398,8 +409,8 @@ function openServiceDatabase(path: string | null): Database {
     throw new ServerConfigError('the database named by OPENSIG_DATABASE could not be opened (it must be a 0600 regular file)');
   }
   try {
-    const expected = loadMigrations().length;
-    const version = db.checkSchema();
+    const expected = migrations.length;
+    const version = db.checkSchema(migrations);
     if (version !== expected) throw new ServerConfigError(`the database schema is at version ${version}, not ${expected}; migrate it first`);
     return db;
   } catch (error) {
@@ -446,9 +457,11 @@ function compose(
   logger: Logger,
   challengeKey: ChallengeKey,
   settings: FinalizationSettings,
+  migrations: readonly Migration[],
+  corroboration: CorroborationResolver = { lookup: async () => undefined },
 ): Composition {
   const notifier = createServiceNotifier(env, logger);
-  const db = openServiceDatabase(config.database);
+  const db = openServiceDatabase(config.database, migrations);
   try {
     const blobs = openServiceBlobs(config.blobRoot);
     const clock = (): Date => new Date();
@@ -489,8 +502,12 @@ function compose(
             },
           });
     const finalization = finalizationOptions === null ? null : new FinalizationRunner(finalizationOptions);
+    const [firstTenant] = db.listTenantIds();
+    const authority = firstTenant && db.forTenant(firstTenant).hasTable('authority_evidence_submissions')
+      ? Object.freeze({ db, blobs, clock, corroboration, cursorKey: randomBytes(32) }) : null;
     return Object.freeze({
-      routes: ROUTES,
+      routes: authority === null ? ROUTES : Object.freeze([...ROUTES, ...AUTHORITY_ROUTES]),
+      authority,
       db,
       blobs,
       notifier,
@@ -519,6 +536,7 @@ function install(app: App, composition: Composition): void {
   app.locals.set(APPROVAL_API, composition.approvals);
   app.locals.set(ARTIFACT_API, composition.artifacts);
   app.locals.set(FINALIZATION_RETRY, composition.finalizationRetry);
+  if (composition.authority !== null) app.locals.set(AUTHORITY_INTAKE, composition.authority);
 }
 
 /**
@@ -567,10 +585,11 @@ export async function startServer(env: Readonly<Record<string, string | undefine
   // ARTIFACT-ROUTES: the fault-hook flag (request #86 (4)), then the seal and trust-anchor
   // settings, refused before anything is composed.
   const finalizationSettings = loadFinalizationSettings(config);
-  const { authenticator, tenants } = loadAuthenticator(config, logger);
+  const migrations = options.migrations ?? loadMigrations();
+  const { authenticator, tenants } = loadAuthenticator(config, logger, migrations);
   let composition: Composition | null = null;
   try {
-    composition = compose(config, env, logger, challengeKey, finalizationSettings);
+    composition = compose(config, env, logger, challengeKey, finalizationSettings, migrations, options.authorityCorroboration);
     // REQ-TIMEOUT (request #32): settle T033's sandbox plan now, with the same memo key as every
     // upload's parsePdf(), so no upload waits for the probe. The server starts whatever the plan
     // is; uploads keep T033's own answers (a refused plan is their 500 sandbox-unavailable).
@@ -593,7 +612,7 @@ async function listenAll(
   plan: ServicePlan,
   distDir: string | undefined,
 ): Promise<RunningServer> {
-  const staticHandler = await loadStaticHandler(config, distDir);
+  const staticHandler = await loadStaticHandler(config, distDir, composition.authority !== null);
   const allowedOrigins = new Set<string>(config.allowedOrigins ?? []);
 
   if (config.relaySocket !== null) prepareSocketPath(config.relaySocket);

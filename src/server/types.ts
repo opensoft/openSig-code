@@ -94,6 +94,8 @@ export interface RequestContext {
   json(): Promise<unknown>;
   /** The PDF body as chunks (application/pdf, at most config.limits.pdfBytes; 413 while streaming). */
   pdf(): AsyncIterable<Uint8Array>;
+  /** The authority upload stream, subject to the lower of the two upload caps. */
+  evidence(): AsyncIterable<Uint8Array>;
 }
 
 export type RouteHandler = (ctx: RequestContext) => Promise<HandlerResult>;

@@ -46,6 +46,7 @@ import { HttpError, type HandlerResult, type RequestContext, type StaticHandler 
 export const MANIFEST_FILE = 'build-provenance.json';
 export const MANIFEST_SCHEMA = 'opensig.ui-build-provenance/1';
 export const SHELL_OUTPUT = 'autograph/index.html';
+const AUTHORITY_SHELL = 'autograph/authority-intake/index.html';
 export const ASSET_PREFIX = '/assets/';
 export const DEFAULT_DIST_DIR: string = fileURLToPath(new URL('../../dist/', import.meta.url));
 export const RELOAD_INTERVAL_MS = 10_000;
@@ -75,6 +76,7 @@ export interface LoadedBuild {
   readonly buildDigest: string;
   readonly assetDigest: string;
   readonly shell: Served;
+  readonly authorityShell?: Served;
   readonly assets: ReadonlyMap<string, Served>;
 }
 
@@ -188,13 +190,14 @@ export function loadBuild(distDir: string): LoadedBuild {
 
   const shellBytes = files.get(SHELL_OUTPUT);
   if (shellBytes === undefined) throw new StaticBuildError('the build has no shell');
-  const assetOutputs = outputs.filter((output) => output.path !== SHELL_OUTPUT);
+  const authorityShell = files.get(AUTHORITY_SHELL);
+  const assetOutputs = outputs.filter((output) => output.path !== SHELL_OUTPUT && output.path !== AUTHORITY_SHELL);
   const assets = new Map<string, Served>();
   const assetPairs: Array<readonly [string, string]> = [];
   for (const output of assetOutputs) {
     const extension = output.path.slice(output.path.lastIndexOf('.'));
     const contentType = ASSET_TYPES.get(extension);
-    if (contentType === undefined) throw new StaticBuildError('only the shell may be HTML');
+    if (contentType === undefined) throw new StaticBuildError('only registered shells may be HTML');
     const within = output.path.slice(OUTPUT_PREFIX.length);
     assetPairs.push([within, output.sha256]);
     const bytes = files.get(output.path);
@@ -203,12 +206,17 @@ export function loadBuild(distDir: string): LoadedBuild {
   }
   if (digestLines(assetPairs) !== assetDigest) throw new StaticBuildError('the asset digest does not match the outputs');
   if (digestLines(outputs.map((output) => [output.path, output.sha256] as const)) !== buildDigest) throw new StaticBuildError('the build digest does not match the outputs');
-  return Object.freeze({ buildDigest, assetDigest, shell: Object.freeze({ bytes: shellBytes, contentType: HTML_TYPE }), assets });
+  return Object.freeze({
+    buildDigest, assetDigest, shell: Object.freeze({ bytes: shellBytes, contentType: HTML_TYPE }),
+    ...(authorityShell === undefined ? {} : { authorityShell: Object.freeze({ bytes: authorityShell, contentType: HTML_TYPE }) }),
+    assets,
+  });
 }
 
 export interface StaticHandlerOptions {
   /** Passed by src/server/main.ts (the seam); serving needs none of it. */
   readonly config: ServerConfig;
+  readonly authorityEnabled?: boolean;
   /**
    * The build output root. main.ts passes StartOptions.distDir here only when a test set it
    * (A-010 row DIST-DIR, request #34), so tests serve a build in a temporary directory.
@@ -247,6 +255,11 @@ export function createStaticHandler(options: StaticHandlerOptions): StaticHandle
       const loaded = current(ctx);
       if (loaded === null) throw new HttpError(503, 'internal');
       return { status: 200, body: loaded.shell.bytes, contentType: loaded.shell.contentType };
+    }
+    if (ctx.operationId === null && ctx.path === '/authority-intake' && options.authorityEnabled) {
+      const shell = current(ctx)?.authorityShell;
+      if (shell === undefined) throw new HttpError(503, 'internal');
+      return { status: 200, body: shell.bytes, contentType: shell.contentType };
     }
     if (ctx.operationId !== null || !ASSET_REQUEST.test(ctx.path)) return null;
     const asset = current(ctx)?.assets.get(ctx.path);

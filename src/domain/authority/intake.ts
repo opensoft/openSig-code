@@ -27,6 +27,7 @@ export interface AuthorityUploadRequest {
   readonly operationKey: string;
   readonly chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
   readonly declaredBytes?: number;
+  readonly filename?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -101,7 +102,7 @@ function uploadReceipt(submission: EvidenceSubmission, replayed: boolean): Autho
 /** Stage and validate before storage. The database transaction publishes the receipt and audit together. */
 export async function submitAuthorityEvidence(
   { db, blobs, clock, maxUploadBytes = MAX_AUTHORITY_UPLOAD_BYTES }: AuthorityIntakeDependencies,
-  { principal, entity: requestedEntity, evidenceType, mediaType, operationKey, chunks, declaredBytes, signal }: AuthorityUploadRequest,
+  { principal, entity: requestedEntity, evidenceType, mediaType, operationKey, chunks, declaredBytes, filename, signal }: AuthorityUploadRequest,
 ): Promise<AuthorityUploadResult> {
   const entity = { tenantId: requestedEntity.tenantId, entityId: requestedEntity.entityId };
   const authorize = () => authorizeAuthority(db, 'submitAuthorityEvidence', principal, entity);
@@ -115,6 +116,9 @@ export async function submitAuthorityEvidence(
   if (mediaType !== AUTHORITY_PDF && mediaType !== AUTHORITY_DOCX) {
     return { ok: false, status: 415, code: 'unsupported_media_type' };
   }
+  if (filename !== undefined && (typeof filename !== 'string' || filename.length === 0 || filename.length > 160 ||
+    !filename.isWellFormed() || !filename.trim() || /[\u0000-\u001f\u007f-\u009f/\\]/u.test(filename) ||
+    filename === '.' || filename === '..')) return INVALID;
   if (declaredBytes !== undefined) {
     if (!Number.isSafeInteger(declaredBytes) || declaredBytes < 1) return INVALID;
     if (declaredBytes > maxUploadBytes) return OVERSIZE;
@@ -126,7 +130,10 @@ export async function submitAuthorityEvidence(
   const actor = principal.ref;
   const store = db.forTenant(entity.tenantId);
   const keyDigest = idempotencyRequestDigest(operationKey);
-  const requestDigest = idempotencyRequestDigest({ evidence_type: evidenceType, media_type: mediaType, digest, byte_count: bytes.length });
+  const requestDigest = idempotencyRequestDigest({
+    evidence_type: evidenceType, media_type: mediaType, digest, byte_count: bytes.length,
+    ...(filename === undefined ? {} : { filename }),
+  });
   function existing(): AuthorityUploadResult | undefined {
     const grant = authorize();
     if (!grant.ok) return grant;
@@ -158,7 +165,7 @@ export async function submitAuthorityEvidence(
       const blob = blobs.put(entity.tenantId, bytes, { expectedDigest: digest });
       const submission: EvidenceSubmission = {
         id: randomUUID(), entityId: entity.entityId, submitterRef: actor, evidenceType, mediaType,
-        submittedAt, byteCount: bytes.length, digest, blobRef: blob.ref, origin: { kind: 'upload' },
+        submittedAt, byteCount: bytes.length, filename, digest, blobRef: blob.ref, origin: { kind: 'upload' },
         operationKeyDigest: keyDigest, requestDigest,
       };
       insertEvidenceSubmission(store, submission);

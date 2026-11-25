@@ -6,6 +6,8 @@ import { authorize, type AuthorizationResult, type AuthorityOperationId } from '
 import type { OperatorPrincipal } from './operator.ts';
 
 const grants = {
+  listAuthorityEntities: ['submitter', 'reviewer'],
+  readAuthoritySubmission: ['submitter', 'reviewer'],
   listAuthoritySubmissions: ['submitter', 'reviewer'],
   submitAuthorityEvidence: ['submitter'],
   reviewAuthorityEvidence: ['reviewer'],

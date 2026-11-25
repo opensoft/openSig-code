@@ -1,0 +1,95 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Corporate records | openSig</title>
+  <link rel="stylesheet" href="/assets/__OPENSIG_ASSET_DIGEST__/authority-intake/styles.css">
+  <script type="module" src="/assets/__OPENSIG_ASSET_DIGEST__/authority-intake/main.js"></script>
+</head>
+<body>
+  <header class="masthead"><div class="frame">openSig</div></header>
+  <main class="frame">
+    <div class="page-header">
+      <div><h1>Corporate records</h1><p>Submit governance documents and review their evidence history.</p></div>
+      <button id="disconnect" type="button" class="secondary" hidden>Disconnect</button>
+    </div>
+    <form id="operator" class="panel" hidden>
+      <label for="access-token">Operator access token</label>
+      <div class="inline"><input id="access-token" type="password" required autocomplete="off" spellcheck="false"><button type="submit">Connect</button></div>
+    </form>
+    <p id="message" role="status" aria-live="polite"></p>
+    <div id="workspace" hidden>
+      <div class="entity-row"><label for="entity">Entity</label><select id="entity"></select></div>
+      <div class="columns">
+        <div class="stack">
+          <form id="upload" class="panel" hidden>
+            <h2>Submit evidence</h2>
+            <label for="evidence-type">Evidence type</label>
+            <select id="evidence-type">
+              <option value="operating_agreement">Operating agreement</option>
+              <option value="bylaws">Bylaws</option>
+              <option value="amendment">Amendment</option>
+              <option value="formation">Formation record</option>
+              <option value="appointment">Appointment</option>
+              <option value="resolution">Resolution</option>
+              <option value="corroboration">Corroboration</option>
+            </select>
+            <label for="file">Evidence file</label>
+            <input id="file" type="file" accept=".pdf,.docx" aria-describedby="file-help" required>
+            <p id="file-help" class="hint">PDF or DOCX, up to 8 MB.</p>
+            <button type="submit">Submit for review</button>
+          </form>
+          <section class="panel" aria-labelledby="submissions-title">
+            <h2 id="submissions-title">Submissions</h2>
+            <p id="empty">No evidence submitted for this entity.</p>
+            <ul id="records"></ul>
+            <button id="more" class="secondary" type="button" hidden>Load more</button>
+          </section>
+        </div>
+        <section id="detail" class="panel" hidden aria-labelledby="record-title">
+          <h2 id="record-title">Evidence details</h2>
+          <dl><dt>Submission ID</dt><dd id="record-id"></dd><dt>SHA-256 digest</dt><dd id="digest"></dd></dl>
+          <button id="download" type="button" class="secondary" hidden>Download original</button>
+          <ol id="history" aria-label="Review history" hidden></ol>
+          <form id="review" hidden>
+            <h3>Review evidence</h3>
+            <label for="notes">Private reviewer notes</label>
+            <textarea id="notes" maxlength="4000" rows="3"></textarea>
+            <div class="inline">
+              <button class="secondary" type="button" data-review="needs_evidence">Request more evidence</button>
+              <button class="secondary" type="button" data-review="rejected">Reject evidence</button>
+            </div>
+            <fieldset>
+              <legend>Corroboration</legend>
+              <label for="source">Corroboration source</label>
+              <select id="source">
+                <option value="">Choose a source</option>
+                <option value="records_custodian">Records custodian</option>
+                <option value="company_counsel">Company counsel</option>
+                <option value="official_record">Official record</option>
+              </select>
+              <label for="reference">Corroboration reference</label>
+              <input id="reference" maxlength="128">
+              <div class="dates">
+                <div><label for="effective-from">Effective from</label><input id="effective-from" type="date"></div>
+                <div><label for="effective-until">Effective until (optional)</label><input id="effective-until" type="date"></div>
+              </div>
+              <button type="button" data-review="verified">Verify evidence</button>
+            </fieldset>
+            <fieldset>
+              <legend>Replacement</legend>
+              <label for="replacement">Verified replacement submission ID</label>
+              <input id="replacement" list="candidates" maxlength="64" spellcheck="false">
+              <datalist id="candidates"></datalist>
+              <button type="button" class="secondary" data-review="superseded">Supersede evidence</button>
+            </fieldset>
+          </form>
+        </section>
+      </div>
+    </div>
+    <noscript><p>Enable JavaScript to submit or review corporate records.</p></noscript>
+  </main>
+</body>
+</html>

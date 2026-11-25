@@ -3,13 +3,13 @@
 // T035 ui-build: the browser typing boundary. The frozen tsconfig.json has no DOM lib, so
 // browser sources bring it in with `/// <reference lib="dom" />`, which widens the globals
 // of the whole program.
-//   UB-06 (A-010 request #33 (2)): the DOM lib directive appears only in src/autograph/, every
+//   UB-06 (A-010 request #33 (2)): the DOM lib directive appears only in the browser source roots, every
 //          browser source there starts with it (and the build refuses one that does not, or
 //          that brings in any other reference), and the server program type-checks with no
 //          DOM at all (with a control showing the directive is what admits a DOM global).
 //   UB-01: browser code stays original and correctly scoped: no .ts file imports Playwright
 //          or its types (and the build refuses a browser module that names it, even for
-//          types only), no TypeScript outside src/autograph/ imports it, and
+//          types only), no TypeScript outside browser source roots imports it, and
 //          tsconfig.browser.json checks browser code with the DOM and without Node types.
 //
 // The pinned TypeScript compiler (a non-shipped dev tool) runs as a child process. Its only
@@ -38,6 +38,7 @@ function assertBuildRefuses(label, overrides, code) {
 }
 
 const CODE_FILE = /\.(?:ts|mts|cts|js|mjs|cjs)$/;
+const isBrowserSource = (path) => path.startsWith('src/autograph/') || path.startsWith('src/authority-intake/');
 const TS_FILE = /\.(?:ts|mts|cts)$/;
 
 function codeFiles(top) {
@@ -76,15 +77,15 @@ function headerHasDomDirective(text) {
   return false;
 }
 
-test('[UB-06] the DOM lib directive appears only in src/autograph/, every browser source starts with it, and the server type-checks without the DOM', () => {
+test('[UB-06] the DOM lib directive appears only in the browser source roots, every browser source starts with it, and the server type-checks without the DOM', () => {
   const files = ['src', 'tests', 'scripts'].flatMap(codeFiles);
   assert.ok(files.length > 100, 'the repository code was found');
   for (const rel of files) {
     if (DIRECTIVE_LINE.test(readFileSync(join(REPO, ...rel.split('/')), 'utf8'))) {
-      assert.ok(rel.startsWith('src/autograph/'), `${rel}: the DOM lib directive belongs only to browser sources under src/autograph/`);
+      assert.ok(isBrowserSource(rel), `${rel}: the DOM lib directive belongs only to browser sources under src/autograph/`);
     }
   }
-  for (const rel of files.filter((path) => path.startsWith('src/autograph/') && path.endsWith('.ts'))) {
+  for (const rel of files.filter((path) => isBrowserSource(path) && path.endsWith('.ts'))) {
     assert.ok(headerHasDomDirective(readFileSync(join(REPO, ...rel.split('/')), 'utf8')), `${rel} starts with the DOM lib directive`);
   }
 
@@ -98,7 +99,7 @@ test('[UB-06] the DOM lib directive appears only in src/autograph/, every browse
   const dir = verifyOutDir();
   const fromDir = (path) => relative(dir, path).split(sep).join('/');
   const config = join(dir, 'tsconfig.server-only.json');
-  writeFileSync(config, `${JSON.stringify({ extends: fromDir(join(REPO, 'tsconfig.json')), compilerOptions: { allowJs: false }, include: [fromDir(join(REPO, 'src'))], exclude: [fromDir(join(REPO, 'src', 'autograph'))] }, null, 2)}\n`);
+  writeFileSync(config, `${JSON.stringify({ extends: fromDir(join(REPO, 'tsconfig.json')), compilerOptions: { allowJs: false }, include: [fromDir(join(REPO, 'src'))], exclude: ['autograph', 'authority-intake'].map((root) => fromDir(join(REPO, 'src', root))) }, null, 2)}\n`);
   const server = runTsc(config);
   assert.equal(server.status, 0, `the server program type-checks with no DOM lib: ${server.output.slice(-2000)}`);
 
@@ -114,15 +115,15 @@ test('[UB-06] the DOM lib directive appears only in src/autograph/, every browse
   assert.equal(admitted.status, 0, `the directive admits the DOM: ${admitted.output.slice(-1000)}`);
 });
 
-test('[UB-01] browser code stays original and scoped: no .ts file imports Playwright or its types, nothing outside src/autograph/ imports it, and tsconfig.browser.json checks it with the DOM lib and without Node types', () => {
+test('[UB-01] browser code stays original and scoped: no .ts file imports Playwright or its types, nothing outside the browser source roots imports it, and tsconfig.browser.json checks it with the DOM lib and without Node types', () => {
   const files = ['src', 'tests', 'scripts'].flatMap(codeFiles);
   assert.ok(files.length > 100, 'the repository code was found');
   for (const rel of files.filter((path) => TS_FILE.test(path))) {
     const text = readFileSync(join(REPO, ...rel.split('/')), 'utf8');
     assert.doesNotMatch(text, /(?:from|import)\s*\(?\s*['"](?:playwright|playwright-core|@playwright\/[^'"]*)['"]/, `${rel}: no .ts file imports Playwright or its types`);
     assert.doesNotMatch(text, /<reference\s+types\s*=\s*["'](?:playwright|@playwright)/, `${rel}: no Playwright type reference`);
-    if (!rel.startsWith('src/autograph/')) {
-      assert.doesNotMatch(text, /(?:from|import)\s*\(?\s*['"][^'"]*\/autograph\/[^'"]*['"]/, `${rel}: no TypeScript outside the browser sources imports them (the server serves built bytes)`);
+    if (!isBrowserSource(rel)) {
+      assert.doesNotMatch(text, /(?:from|import)\s*\(?\s*['"][^'"]*\/(?:autograph|authority-intake)\/[^'"]*['"]/, `${rel}: no TypeScript outside the browser sources imports them (the server serves built bytes)`);
     }
   }
 
@@ -130,6 +131,8 @@ test('[UB-01] browser code stays original and scoped: no .ts file imports Playwr
   assertBuildRefuses('a browser module importing Playwright', { 'src/autograph/types.ts': `${SPDX}\n${DOM_DIRECTIVE}\nimport { chromium } from 'playwright';\nexport const c = chromium;\n` }, 'module-specifier');
   assertBuildRefuses('a browser module importing Playwright types', { 'src/autograph/types.ts': `${SPDX}\n${DOM_DIRECTIVE}\nimport type { Page } from 'playwright';\nexport type P = Page;\n` }, 'module-specifier');
 
+  const authority = runTsc(join(REPO, 'tsconfig.authority-browser.json'));
+  assert.equal(authority.status, 0, 'the corporate records UI type-checks without Node types: ' + authority.output.slice(-2000));
   const root = syntheticRoot({}, 'browser-tsc');
   const clean = runTsc(join(root, 'tsconfig.browser.json'));
   assert.equal(clean.status, 0, `the synthetic browser sources type-check: ${clean.output.slice(-2000)}`);

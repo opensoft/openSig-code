@@ -60,6 +60,9 @@ import { fileURLToPath } from 'node:url';
 export const SCHEMA = 'opensig.ui-build-provenance/1';
 export const CONFIG_FILE = 'tsconfig.browser.json';
 export const SOURCE_ROOT = 'src/autograph';
+const AUTHORITY_ROOT = 'src/authority-intake';
+const AUTHORITY_DIRECTORY = 'authority-intake';
+const AUTHORITY_SHELL = AUTHORITY_ROOT + '/index.html';
 export const OUTPUT_DIR = 'autograph';
 export const MANIFEST_FILE = 'build-provenance.json';
 export const SHELL_SOURCE = `${SOURCE_ROOT}/index.html`;
@@ -144,7 +147,7 @@ function readInput(ctx, rel, role) {
   const segments = rel.split('/');
   if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) refuse('input-path', `${rel} is not a plain relative path`);
   if (segments.includes('node_modules')) refuse('non-shipped-input', `${rel} lies under node_modules/; inputs from packages are refused`);
-  if (rel !== CONFIG_FILE && !rel.startsWith(`${SOURCE_ROOT}/`)) refuse('input-path', `${rel} is outside ${SOURCE_ROOT}/`);
+  if (rel !== CONFIG_FILE && !sourceRoot(rel)) refuse('input-path', `${rel} is outside ${SOURCE_ROOT}/`);
   const abs = absolute(ctx, rel);
   const stat = lstatOrNull(abs);
   if (stat === null || stat.isSymbolicLink() || !stat.isFile()) refuse('input-not-regular', `${rel} is not a regular file`);
@@ -210,6 +213,10 @@ function walk(ctx, rel, depth, files) {
   }
 }
 
+function sourceRoot(rel) {
+  return [SOURCE_ROOT, AUTHORITY_ROOT].find((root) => rel.startsWith(root + '/'));
+}
+
 function collectSources(ctx) {
   let dir = ctx.root;
   for (const segment of SOURCE_ROOT.split('/')) {
@@ -221,11 +228,17 @@ function collectSources(ctx) {
   const files = [];
   walk(ctx, SOURCE_ROOT, 0, files);
   if (files.length === 0) refuse('no-sources', `${SOURCE_ROOT}/ holds no files: there are no browser sources to build`);
+  const authority = lstatOrNull(absolute(ctx, AUTHORITY_ROOT));
+  if (authority !== null) {
+    if (authority.isSymbolicLink() || !authority.isDirectory()) refuse('source-root', AUTHORITY_ROOT + ' must be a real directory, not a link');
+    walk(ctx, AUTHORITY_ROOT, 0, files);
+    if (!files.includes(AUTHORITY_SHELL)) refuse('no-shell', AUTHORITY_SHELL + ' is missing');
+  }
   return files.sort(byString);
 }
 
 function kindOf(rel) {
-  if (rel === SHELL_SOURCE) return 'shell';
+  if (rel === SHELL_SOURCE || rel === AUTHORITY_SHELL) return 'shell';
   if (rel.endsWith('.d.ts')) return null;
   if (rel.endsWith('.ts')) return 'script';
   if (rel.endsWith('.css')) return 'stylesheet';
@@ -286,8 +299,8 @@ function checkSpecifiers(rel, js, scripts) {
       refuse('module-specifier', `${shown}: imports must be relative and name the built .js module (TypeScript resolves ./x.js to ./x.ts); only built modules exist in the browser`);
     }
     const target = posix.normalize(posix.join(posix.dirname(rel), specifier));
-    if (!target.startsWith(`${SOURCE_ROOT}/`) || !scripts.has(`${target.slice(0, -'.js'.length)}.ts`)) {
-      refuse('module-specifier', `${shown}: the import names no script under ${SOURCE_ROOT}/`);
+    if (sourceRoot(target) !== sourceRoot(rel) || !scripts.has(`${target.slice(0, -'.js'.length)}.ts`)) {
+      refuse('module-specifier', `${shown}: the import names no script in its browser source root`);
     }
   }
 }
@@ -382,7 +395,9 @@ function shellProblem(text, assets) {
 }
 
 function outputFor(rel, kind) {
-  const within = rel.slice(SOURCE_ROOT.length + 1);
+  const root = sourceRoot(rel);
+  const path = rel.slice(root.length + 1);
+  const within = root === AUTHORITY_ROOT ? AUTHORITY_DIRECTORY + '/' + path : path;
   if (kind === 'script') return `${within.slice(0, -'.ts'.length)}.js`;
   return within;
 }
@@ -392,12 +407,12 @@ function extensionOf(path) {
 }
 
 function checkOutRoot(root, out) {
-  const sources = join(root, ...SOURCE_ROOT.split('/'));
+  const sources = [SOURCE_ROOT, AUTHORITY_ROOT].map((source) => join(root, ...source.split('/')));
   const inside = (parent, child) => {
     const rel = relative(parent, child);
     return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
   };
-  if (inside(out, root) || inside(sources, out) || inside(out, sources)) refuse('output-root', 'the output root must not contain the project root or the sources, or lie inside the sources');
+  if (inside(out, root) || sources.some((source) => inside(source, out) || inside(out, source))) refuse('output-root', 'the output root must not contain the project root or the sources, or lie inside the sources');
 }
 
 function prepareOutRoot(out) {
@@ -441,6 +456,7 @@ function writeTree(out, outputs, manifestText) {
  * Build the browser sources under `root` into `out`; returns the provenance manifest.
  * Throws BuildRefused (nothing written) when an input, the configuration or the output root
  * breaks a rule.
+ * @param {{root?: string, out?: string}} [options]
  */
 export function buildUi({ root = REPO_ROOT, out } = {}) {
   const ctx = { root: resolve(root), inputs: [], totalBytes: 0 };
@@ -458,6 +474,9 @@ export function buildUi({ root = REPO_ROOT, out } = {}) {
   }
   if (!kinds.has(SHELL_SOURCE)) refuse('no-shell', `${SHELL_SOURCE} is missing`);
   const scripts = new Set(files.filter((rel) => kinds.get(rel) === 'script'));
+  if (new Set(files.map((rel) => outputFor(rel, kinds.get(rel)))).size !== files.length) {
+    refuse('output-path', 'browser sources map to the same output path');
+  }
   const assets = new Set(files.filter((rel) => kinds.get(rel) !== 'shell').map((rel) => outputFor(rel, kinds.get(rel))));
 
   const texts = new Map();
@@ -500,10 +519,16 @@ export function buildUi({ root = REPO_ROOT, out } = {}) {
   }
 
   const assetDigest = digestLines(outputs.map((output) => [output.within, sha256Hex(output.data)]));
-  const shellText = texts.get(SHELL_SOURCE);
-  const shellIssue = shellProblem(shellText, assets);
-  if (shellIssue) refuse('inline-shell', `${SHELL_SOURCE}: ${shellIssue}`);
-  outputs.push({ path: SHELL_OUTPUT, within: 'index.html', from: SHELL_SOURCE, transform: 'asset-digest', data: Buffer.from(shellText.split(ASSET_TOKEN).join(assetDigest), 'utf8') });
+  for (const rel of [SHELL_SOURCE, AUTHORITY_SHELL]) {
+    const shellText = texts.get(rel);
+    if (shellText === undefined) continue;
+    const shellIssue = shellProblem(shellText, assets);
+    if (shellIssue) refuse('inline-shell', rel + ': ' + shellIssue);
+    const within = outputFor(rel, 'shell');
+    const url = rel === SHELL_SOURCE ? SHELL_URL : '/' + AUTHORITY_DIRECTORY;
+    outputs.push({ path: OUTPUT_DIR + '/' + within, within, from: rel, url, transform: 'asset-digest',
+      data: Buffer.from(shellText.split(ASSET_TOKEN).join(assetDigest), 'utf8') });
+  }
   outputs.sort((a, b) => byString(a.path, b.path));
 
   const records = outputs.map((output) => ({
@@ -512,7 +537,7 @@ export function buildUi({ root = REPO_ROOT, out } = {}) {
     bytes: output.data.length,
     from: output.from,
     transform: output.transform,
-    url: output.path === SHELL_OUTPUT ? SHELL_URL : `${ASSET_PREFIX}${assetDigest}/${output.within}`,
+    url: output.url ?? `${ASSET_PREFIX}${assetDigest}/${output.within}`,
     content_type: CONTENT_TYPES[extensionOf(output.path)],
   }));
   const manifest = {
@@ -521,6 +546,7 @@ export function buildUi({ root = REPO_ROOT, out } = {}) {
     runtime: { node: process.version, strip: STRIP_ENGINE },
     config: CONFIG_FILE,
     source_root: SOURCE_ROOT,
+    ...(kinds.has(AUTHORITY_SHELL) ? { source_roots: [SOURCE_ROOT, AUTHORITY_ROOT] } : {}),
     inputs: [...ctx.inputs].sort((a, b) => byString(a.path, b.path)),
     outputs: records,
     asset_digest: assetDigest,

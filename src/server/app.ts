@@ -79,7 +79,8 @@ import type { Duplex } from 'node:stream';
 import { authorize, operationScheme, type OperationId } from '../api/auth/matrix.ts';
 import type { OperatorAuthenticator, OperatorPrincipal } from '../api/auth/operator.ts';
 import type { RouteDefinition } from '../api/routes.ts';
-import { abortBody, checkDeclaredLength, createBodyState, pdfBody, readJsonBody, type BodyState } from './body.ts';
+import { MAX_AUTHORITY_UPLOAD_BYTES } from '../domain/authority/intake.ts';
+import { abortBody, boundedChunks, checkDeclaredLength, createBodyState, pdfBody, readJsonBody, type BodyState } from './body.ts';
 import type { ServerConfig } from './config.ts';
 import { errorBody, newCorrelationId } from './errors.ts';
 import { RESERVED_HEADERS, securityHeaders, type Caching, type Framing } from './headers.ts';
@@ -268,7 +269,7 @@ function hasBody(req: IncomingMessage): boolean {
 
 export function createApp(options: AppOptions): App {
   const surface = options.surface ?? 'public';
-  const routes = options.routes.filter((route) => surface === 'public' || operationScheme(route.operationId) === 'operator').map(compile);
+  const routes = options.routes.filter((route) => surface === 'public' || (!route.publicOnly && operationScheme(route.operationId) === 'operator')).map(compile);
   const locals = new Map<string, unknown>();
   const logger = options.logger;
   const connections = new WeakMap<Socket, Connection>();
@@ -361,6 +362,7 @@ export function createApp(options: AppOptions): App {
       const found = match(lookupMethod, path);
       let principal: OperatorPrincipal | null = null;
 
+      const evidenceLimit = Math.min(MAX_AUTHORITY_UPLOAD_BYTES, options.config.limits.pdfBytes);
       const context = (operationId: OperationId | null, params: Record<string, string>): RequestContext => ({
         operationId,
         params: Object.freeze({ ...params }),
@@ -373,6 +375,7 @@ export function createApp(options: AppOptions): App {
         locals,
         json: () => readJsonBody(req, options.config.limits.jsonBytes, bodyState, timing),
         pdf: () => pdfBody(req, options.config.limits.pdfBytes, bodyState, timing),
+        evidence: () => boundedChunks(req, evidenceLimit, bodyState, timing),
       });
 
       if (found === null) {
@@ -414,6 +417,7 @@ export function createApp(options: AppOptions): App {
 
       if (route.body === 'json') checkDeclaredLength(req, options.config.limits.jsonBytes);
       if (route.body === 'pdf') checkDeclaredLength(req, options.config.limits.pdfBytes);
+      if (route.body === 'evidence') checkDeclaredLength(req, evidenceLimit);
 
       const ctx = context(operation, params);
       let result: HandlerResult | null = null;

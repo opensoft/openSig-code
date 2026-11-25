@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.browser.json",
+  "compilerOptions": {
+    "rootDir": "src/authority-intake",
+    "outDir": "dist/autograph/authority-intake"
+  },
+  "include": ["src/authority-intake"]
+}

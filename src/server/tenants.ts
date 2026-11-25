@@ -22,7 +22,7 @@ import { existsSync } from 'node:fs';
 import type { OperatorAuthConfig, TenantIdentity } from '../api/auth/config.ts';
 import type { TenantPolicy } from '../api/auth/operator.ts';
 import { openDatabase, type Database, type Row } from '../storage/db/index.ts';
-import { loadMigrations } from '../storage/schema/migrations.ts';
+import { loadMigrations, type Migration } from '../storage/schema/migrations.ts';
 import { ServerConfigError } from './config.ts';
 
 const OPERATOR_ROLES: readonly string[] = ['sender', 'tenant_admin', 'service'];
@@ -81,9 +81,9 @@ function refuse(message: string): never {
   throw new ServerConfigError(`operator authentication refused: ${message}`);
 }
 
-function checkAgreement(db: Database, auth: OperatorAuthConfig): string[] {
-  const expected = loadMigrations().length;
-  const version = db.checkSchema();
+function checkAgreement(db: Database, auth: OperatorAuthConfig, migrations: readonly Migration[]): string[] {
+  const expected = migrations.length;
+  const version = db.checkSchema(migrations);
   if (version !== expected) refuse(`the database schema is at version ${version}, not ${expected}; migrate it first`);
   const recorded = db.listTenantIds();
   const configured = auth.tenants.map((tenant) => tenant.tenantId);
@@ -104,7 +104,7 @@ function checkAgreement(db: Database, auth: OperatorAuthConfig): string[] {
  * ServerConfigError when no database is configured, it does not exist, cannot be opened, is
  * not migrated, or disagrees with the configuration.
  */
-export function openTenantPolicy(databasePath: string | null, auth: OperatorAuthConfig): TenantPolicySource {
+export function openTenantPolicy(databasePath: string | null, auth: OperatorAuthConfig, migrations: readonly Migration[] = loadMigrations()): TenantPolicySource {
   if (databasePath === null) refuse('the tenants table is required: set OPENSIG_DATABASE (or OPENSIG_DATA_DIR)');
   if (!existsSync(databasePath)) refuse('the database named by OPENSIG_DATABASE does not exist');
   let db: Database;
@@ -115,7 +115,7 @@ export function openTenantPolicy(databasePath: string | null, auth: OperatorAuth
   }
   let tenantIds: string[];
   try {
-    tenantIds = checkAgreement(db, auth);
+    tenantIds = checkAgreement(db, auth, migrations);
   } catch (error) {
     db.close();
     if (error instanceof ServerConfigError) throw error;

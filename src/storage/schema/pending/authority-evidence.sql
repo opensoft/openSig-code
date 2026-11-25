@@ -20,6 +20,7 @@ CREATE TABLE authority_evidence_submissions (
   submitted_at TEXT NOT NULL
     CHECK (submitted_at GLOB '[0-9][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'),
   byte_count INTEGER NOT NULL CHECK (byte_count > 0),
+  filename TEXT CHECK (length(filename) BETWEEN 1 AND 160),
   digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
   blob_ref TEXT NOT NULL CHECK (blob_ref = 'tenants/' || tenant_id || '/sha256/' || digest),
   origin TEXT NOT NULL CHECK (origin IN ('upload', 'sharepoint')),

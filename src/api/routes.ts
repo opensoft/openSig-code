@@ -43,6 +43,7 @@
 // idempotent over a registry that already carries its map.
 
 import { ARTIFACT_HANDLERS } from './artifacts/handlers.ts';
+import { AUTHORITY_HANDLERS } from './authority/intake.ts';
 import { withRecipientMutation } from './auth/recipient-session.ts';
 import type { OperationId } from './auth/matrix.ts';
 import { ENVELOPE_HANDLERS } from './envelopes/handlers.ts';
@@ -53,7 +54,7 @@ import { CEREMONY_HANDLERS, ceremonyAuthority } from './recipients/handlers.ts';
 import type { RouteHandler } from '../server/types.ts';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
-export type BodyKind = 'none' | 'json' | 'pdf';
+export type BodyKind = 'none' | 'json' | 'pdf' | 'evidence';
 
 export interface RouteDefinition {
   readonly operationId: OperationId;
@@ -64,6 +65,7 @@ export interface RouteDefinition {
   /** Task that implements the handler. */
   readonly owner: string;
   readonly handler: RouteHandler | null;
+  readonly publicOnly?: boolean;
 }
 
 function route(operationId: OperationId, method: HttpMethod, path: string, body: BodyKind, owner: string, handler: RouteHandler | null = null): RouteDefinition {
@@ -178,3 +180,14 @@ export { FINALIZATION_HANDLERS, withFinalizationHandlers };
 export const ROUTES: readonly RouteDefinition[] = withFinalizationHandlers(
   withArtifactHandlers(withApprovalHandlers(withEnvelopeHandlers(withRecipientHandlers(CONTRACT_ROUTES)))),
 );
+
+// Feature 002 mounts these only when its evidence schema is installed.
+const SUBMISSIONS = '/v1/authority/entities/{entity_id}/submissions';
+export const AUTHORITY_ROUTES: readonly RouteDefinition[] = Object.freeze([
+  route('listAuthorityEntities', 'GET', '/v1/authority/entities', 'none', 'T013', AUTHORITY_HANDLERS.listAuthorityEntities),
+  route('listAuthoritySubmissions', 'GET', SUBMISSIONS, 'none', 'T013', AUTHORITY_HANDLERS.listAuthoritySubmissions),
+  route('submitAuthorityEvidence', 'POST', SUBMISSIONS, 'evidence', 'T013', AUTHORITY_HANDLERS.submitAuthorityEvidence),
+  route('readAuthoritySubmission', 'GET', SUBMISSIONS + '/{submission_id}', 'none', 'T013', AUTHORITY_HANDLERS.readAuthoritySubmission),
+  route('reviewAuthorityEvidence', 'POST', SUBMISSIONS + '/{submission_id}/reviews', 'json', 'T013', AUTHORITY_HANDLERS.reviewAuthorityEvidence),
+  route('readPrivateAuthorityEvidence', 'GET', SUBMISSIONS + '/{submission_id}/versions/{evidence_version}/content', 'none', 'T013', AUTHORITY_HANDLERS.readPrivateAuthorityEvidence),
+].map((definition) => Object.freeze({ ...definition, publicOnly: true })));

@@ -29,6 +29,7 @@ export interface EvidenceSubmission {
   readonly mediaType: AuthorityMediaType;
   readonly submittedAt: string;
   readonly byteCount: number;
+  readonly filename?: string;
   readonly digest: string;
   readonly blobRef: string;
   readonly origin: EvidenceOrigin;
@@ -80,7 +81,7 @@ function submission(row: Row): EvidenceSubmission {
   return {
     id: text(row, 'id'), entityId: text(row, 'entity_id'), submitterRef: text(row, 'submitter_ref'),
     evidenceType: evidenceType as AuthorityEvidenceType, mediaType, submittedAt: text(row, 'submitted_at'),
-    byteCount: number(row, 'byte_count'), digest: text(row, 'digest'), blobRef: text(row, 'blob_ref'), origin,
+    byteCount: number(row, 'byte_count'), filename: optionalText(row, 'filename') ?? undefined, digest: text(row, 'digest'), blobRef: text(row, 'blob_ref'), origin,
     operationKeyDigest: text(row, 'operation_key_digest'), requestDigest: text(row, 'request_digest'),
   };
 }
@@ -92,7 +93,7 @@ export function insertEvidenceSubmission(store: TenantStore, record: EvidenceSub
   store.insert('authority_evidence_submissions', {
     entity_id: record.entityId, id: record.id, submitter_ref: record.submitterRef,
     evidence_type: record.evidenceType, media_type: record.mediaType, submitted_at: record.submittedAt,
-    byte_count: record.byteCount, digest: record.digest, blob_ref: record.blobRef,
+    byte_count: record.byteCount, filename: record.filename ?? null, digest: record.digest, blob_ref: record.blobRef,
     origin: origin.kind, source_binding_id: provider?.bindingId ?? null, source_item_id: provider?.itemId ?? null,
     source_version: provider?.version ?? null, source_tag: provider?.tag ?? null,
     operation_key_digest: record.operationKeyDigest, request_digest: record.requestDigest,
@@ -102,6 +103,14 @@ export function insertEvidenceSubmission(store: TenantStore, record: EvidenceSub
 export function readEvidenceSubmission(store: TenantStore, entityId: AuthorityEntityId, id: AuthorityEvidenceId): EvidenceSubmission | undefined {
   const row = store.get('authority_evidence_submissions', { entity_id: entityId, id });
   return row && submission(row);
+}
+
+export function listEvidenceSubmissions(
+  store: TenantStore, entityId: AuthorityEntityId, limit: number, after?: AuthorityEvidenceId,
+): EvidenceSubmission[] {
+  return store.list('authority_evidence_submissions', {
+    entity_id: entityId, ...(after === undefined ? {} : { id: { op: '>', value: after } }),
+  }, { orderBy: [['id', 'asc']], limit }).map(submission);
 }
 
 export function findUploadReplay(store: TenantStore, entityId: AuthorityEntityId, submitterRef: string, operationKeyDigest: string): EvidenceSubmission | undefined {

@@ -43,6 +43,8 @@ CREATE TABLE authority_entity_grants (
   FOREIGN KEY (tenant_id, entity_id) REFERENCES authority_entities (tenant_id, id)
 ) STRICT, WITHOUT ROWID;
 
+CREATE INDEX authority_grants_of_principal ON authority_entity_grants (tenant_id, principal_ref, entity_id);
+
 CREATE TRIGGER authority_entities_immutable_update BEFORE UPDATE ON authority_entities
 BEGIN
   SELECT RAISE(ABORT, 'authority entity identity is immutable');

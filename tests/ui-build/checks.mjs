@@ -12,6 +12,15 @@ import { isAbsolute, join, sep } from 'node:path';
 import { ASSET_TOKEN, BUILDER, builderRealPath, derivationProblem, inlineFindings, isWithin, kindOfOutput, listTree, nonShippedPackageDirs, REPO, sha256, traceSummary } from './support.mjs';
 
 const SCHEMA = 'opensig.ui-build-provenance/1';
+const BROWSER_ROOTS = ['src/autograph', 'src/authority-intake'];
+const SHELLS = new Map([
+  ['autograph/index.html', { source: 'src/autograph/index.html', url: '/sign' }],
+  ['autograph/authority-intake/index.html', { source: 'src/authority-intake/index.html', url: '/authority-intake' }],
+]);
+
+function isBuildInput(path) {
+  return path === 'tsconfig.browser.json' || BROWSER_ROOTS.some((root) => path.startsWith(root + '/'));
+}
 
 /**
  * UB-05 (A-010 request #33 (3)): every file in the output root is accounted for. It holds no
@@ -43,7 +52,7 @@ export function assertOnlyOriginalBytes(root, out, manifest) {
 
   const inputs = new Map(manifest.inputs.map((input) => [input.path, input]));
   for (const input of manifest.inputs) {
-    assert.ok(input.path === 'tsconfig.browser.json' || input.path.startsWith('src/autograph/'), `${input.path}: an input of this build`);
+    assert.ok(isBuildInput(input.path), `${input.path}: an input of this build`);
     const bytes = readFileSync(join(root, ...input.path.split('/')));
     assert.equal(sha256(bytes), input.sha256, `${input.path}: the recorded digest is the file's`);
     if (input.role === 'config') continue;
@@ -67,7 +76,10 @@ export function assertOnlyOriginalBytes(root, out, manifest) {
     } else if (output.transform === 'copy') {
       assert.ok(bytes.equals(sourceBytes), `${output.path}: a byte-for-byte copy`);
     } else if (output.transform === 'asset-digest') {
-      assert.equal(output.path, 'autograph/index.html');
+      const shell = SHELLS.get(output.path);
+      assert.ok(shell, 'only registered shells use the asset-digest transform');
+      assert.equal(output.from, shell.source);
+      assert.equal(output.url, shell.url);
       assert.equal(text, sourceText.split(ASSET_TOKEN).join(manifest.asset_digest), 'the shell is its source with the asset digest filled in');
     } else {
       assert.fail(`${output.path}: unknown transform ${output.transform}`);
@@ -84,14 +96,19 @@ export function assertNoInline(out, manifest) {
     const text = readFileSync(join(out, ...output.path.split('/')), 'utf8');
     assert.deepEqual(inlineFindings(kindOfOutput(output.path), text), [], `${output.path}: no inline script or style`);
   }
-  const shell = readFileSync(join(out, 'autograph', 'index.html'), 'utf8');
   const urls = new Set(manifest.outputs.map((output) => output.url));
-  const references = [...shell.matchAll(/<(?:script|link)\b[^>]*?\s(?:src|href)="([^"]+)"/g)].map((match) => match[1]);
-  assert.ok(references.length > 0, 'the shell loads its script and styles from files');
-  for (const reference of references) {
-    assert.ok(reference.startsWith(`/assets/${manifest.asset_digest}/`) && urls.has(reference), `${reference}: an asset of this very build`);
+  const shells = manifest.outputs.filter((output) => output.path.endsWith('.html'));
+  assert.ok(shells.some((output) => output.path === 'autograph/index.html'), 'the signing shell is present');
+  for (const output of shells) {
+    assert.ok(SHELLS.has(output.path), 'only registered shells are built');
+    const shell = readFileSync(join(out, ...output.path.split('/')), 'utf8');
+    const references = [...shell.matchAll(/<(?:script|link)\b[^>]*?\s(?:src|href)="([^"]+)"/g)].map((match) => match[1]);
+    assert.ok(references.length > 0, 'the shell loads its script and styles from files');
+    for (const reference of references) {
+      assert.ok(reference.startsWith('/assets/' + manifest.asset_digest + '/') && urls.has(reference), reference + ': an asset of this very build');
+    }
+    for (const match of shell.matchAll(/<script\b([^>]*)>/g)) assert.match(match[1], /\stype="module"/, 'every script is an external module');
   }
-  for (const match of shell.matchAll(/<script\b([^>]*)>/g)) assert.match(match[1], /\stype="module"/, 'every script is an external module');
 }
 
 /**
@@ -111,7 +128,7 @@ export function assertProvenance({ root, out, manifest, trace, forbidden = [] })
     const segments = input.path.split('/');
     assert.ok(!isAbsolute(input.path) && !segments.includes('..') && !segments.includes('.'), `${input.path}: repository-relative`);
     assert.ok(!segments.includes('node_modules'), `${input.path}: not under node_modules/`);
-    assert.ok(input.path === 'tsconfig.browser.json' || input.path.startsWith('src/autograph/'), `${input.path}: an input of the browser build only`);
+    assert.ok(isBuildInput(input.path), `${input.path}: an input of the browser build only`);
     assert.match(input.sha256, /^[0-9a-f]{64}$/);
     const path = join(root, ...segments);
     for (const dir of packageDirs) assert.ok(!isWithin(dir, path), `${input.path}: not inside a non-shipped package`);
@@ -125,8 +142,8 @@ export function assertProvenance({ root, out, manifest, trace, forbidden = [] })
   const { reads, lists, writes, unattributed } = traceSummary(trace);
   assert.deepEqual(unattributed, [], 'every traced call names a path');
   assert.deepEqual([...reads].sort(), [...inputPaths, builderRealPath()].sort(), 'the build read exactly the inputs its manifest lists, plus its own source for its digest');
-  const sources = join(root, 'src', 'autograph');
-  for (const dir of lists) assert.ok(isWithin(sources, dir) || isWithin(out, dir), `${dir}: listed only inside the sources or the output root`);
+  const sources = BROWSER_ROOTS.map((source) => join(root, ...source.split('/')));
+  for (const dir of lists) assert.ok(sources.some((source) => isWithin(source, dir)) || isWithin(out, dir), `${dir}: listed only inside the sources or the output root`);
   for (const path of writes) assert.ok(isWithin(out, path), `${path}: written only inside the output root`);
   assertUntouched([...reads, ...lists, ...writes], packageDirs);
 }
